@@ -20,6 +20,7 @@ function rankedExposures(input, catalog) {
     const deployment = deployments.get(deploymentId);
     if (!isOpen(input, deployment, day)) return;
     const site = new Site(catalog, deployment);
+    site.exposures = [];
     for (const [advisoryId, { fix_by: fixBy }] of exposures.get(deploymentId)) {
       const { advisory, order, entry, spans, closers } = facts.get(advisoryId);
       const pack = site.packs.get(entry);
@@ -31,8 +32,13 @@ function rankedExposures(input, catalog) {
       });
     }
   });
-  return ranked.sort((a, b) => b.weight - a.weight
+  ranked.sort((a, b) => b.weight - a.weight
     || a.deploymentOrder - b.deploymentOrder || a.order - b.order);
+  ranked.forEach((exposure, rank) => {
+    exposure.rank = rank;
+    exposure.site.exposures.push(exposure);
+  });
+  return ranked;
 }
 
 /** The oldest version that closes the exposure on its own within the slots, or -1. */
@@ -49,7 +55,7 @@ function closerFor({ site, pack, spans, alone }, paid, slots) {
 export function planStart(input, catalog = buildCatalog(input)) {
   const { slots } = input;
   catalog.steps = 0;
-  let waiting = rankedExposures(input, catalog);
+  const ranked = rankedExposures(input, catalog);
   const paid = new Paid();
   const upgrades = [];
   const add = (site, pack, to) => {
@@ -58,27 +64,44 @@ export function planStart(input, catalog = buildCatalog(input)) {
     upgrades.push(upgradeTo(pack.entry, site.deployment.deployment_id, to));
   };
 
-  for (;;) {
-    const before = upgrades.length;
-    for (const exposure of waiting) {
-      if (exposure.pack.moved) continue;
-      const to = closerFor(exposure, paid, slots);
-      if (to >= 0) add(exposure.site, exposure.pack, to);
+  /** Walks `list` until a walk adds nothing. What found no upgrade finds one later only when
+   *  something moved on its deployment, so the next walk needs those deployments alone. */
+  const walk = (list) => {
+    let exposures = list;
+    while (exposures.length) {
+      const changed = new Set();
+      for (const exposure of exposures) {
+        if (exposure.pack.moved) continue;
+        const to = closerFor(exposure, paid, slots);
+        if (to < 0) continue;
+        add(exposure.site, exposure.pack, to);
+        changed.add(exposure.site);
+      }
+      exposures = [...changed].flatMap((site) => site.exposures).sort((a, b) => a.rank - b.rank);
     }
-    waiting = waiting.filter(({ pack }) => !pack.moved);
-    if (upgrades.length > before) continue;
+  };
+  const setFor = ({ site, pack, spans }) => {
+    if (pack.moved || pack.alone) return null;     // alone, the walk has tried all it can do
+    if (oldestCloser(site.candidates(pack), pack.from, spans) < 0) return null;
+    return site.smallestSet(pack, (at) => !covers(spans, at), slots - paid.count, paid);
+  };
 
-    let set = null;
-    for (const exposure of waiting) {
-      const { site, pack, spans } = exposure;
-      if (site.isAlone(pack)) continue;            // the walk has tried all it can do
-      if (oldestCloser(site.candidates(pack), pack.from, spans) < 0) continue;
-      set = site.smallestSet(pack, (at) => !covers(spans, at), slots - paid.count, paid);
-      if (set) {
-        for (const [moved, to] of set) add(site, moved, to);
-        break;
+  walk(ranked);
+  for (let i = 0; i < ranked.length; i += 1) {
+    let exposure = ranked[i];
+    let set = setFor(exposure);
+    while (set) {
+      const { site } = exposure;
+      for (const [moved, to] of set) add(site, moved, to);
+      walk(site.exposures);
+      // of the exposures passed over so far, only those of this deployment may have a set now
+      set = null;
+      for (exposure of site.exposures) {
+        if (exposure.rank > i) break;
+        set = setFor(exposure);
+        if (set) break;
       }
     }
-    if (!set) return upgrades;
   }
+  return upgrades;
 }

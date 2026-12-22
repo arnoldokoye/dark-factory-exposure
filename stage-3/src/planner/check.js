@@ -11,7 +11,10 @@ export function planProblem(input, upgrades, catalog = buildCatalog(input)) {
   catalog.steps = 0;
   const sites = new Map();
   const siteOf = (id) => {
-    if (!sites.has(id)) sites.set(id, new Site(catalog, deployments.get(id)));
+    if (!sites.has(id)) {
+      const known = catalog.sites.get(id);   // one the planner left alone still knows what cannot be done
+      sites.set(id, known?.version === 0 ? known : new Site(catalog, deployments.get(id)));
+    }
     return sites.get(id);
   };
   const paid = new Paid();
@@ -52,7 +55,7 @@ export function planProblem(input, upgrades, catalog = buildCatalog(input)) {
     }
     for (const [pack, lists] of closing) {
       const closes = (at) => lists.some((spans) => !covers(spans, at));
-      if (site.smallestSet(pack, closes, slots - paid.count, paid)) {
+      if (site.smallestSet(pack, closes, slots - paid.count, paid, true)) {
         return `a free slot while an exposure of ${pairKey(id, pack.entry.key)} could be closed`;
       }
     }

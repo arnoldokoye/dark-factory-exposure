@@ -4,23 +4,82 @@
 // A requirement must hold when either of its packages is upgraded; one between two packages that
 // stay may be broken already. So once a package is moved, every requirement that breaks forces
 // its other package to move too, and a set is found by choosing a version for each forced one.
+//
+// Positions are kept as sets of bits. For two packages with requirements between them, `pairRows`
+// holds for each position of the one the positions of the other it goes with; all deployments share it.
 import { positionOf } from './catalog.js';
 
-const MOST_STEPS = 80_000;       // of set search in one plan; the worst case is exponential
+const MOST_STEPS = 60_000;       // of set search in one plan; the worst case is exponential
 
-/** Whether requirements between `a` at position `v` and `b` at position `w` hold, both ways. */
-function fits(a, v, b, w) {
-  const wants = a.needs[v].get(b);
-  if (wants && (w < wants[0] || w >= wants[1])) return false;
-  const wanted = b.needs[w].get(a);
-  return !wanted || (v >= wanted[0] && v < wanted[1]);
+const has = (bits, at) => (bits[at >> 5] >>> (at & 31)) & 1;
+
+/** The positions of a related package `other` that go with one of the positions `cur` of `pack`, or
+ *  with `pack` staying where it is unless it is forced to move; null when that is all of `open`
+ *  and the place where `other` stands. The result is good until the next call. */
+function allowedBy({ at, forced }, cur, rows, other, open) {
+  const width = open.length;
+  const allowed = scratch.length === width ? scratch : (scratch = new Int32Array(width));
+  if (forced) allowed.fill(0);
+  else allowed.set(rows[at]);
+  const covered = () => {
+    for (let j = 0; j < width; j += 1) if ((open[j] & ~allowed[j]) !== 0) return false;
+    return has(allowed, other.at) === 1;
+  };
+  if (!forced && covered()) return null;
+  for (let i = 0; i < cur.length; i += 1) {
+    for (let word = cur[i]; word !== 0; word &= word - 1) {
+      const row = rows[i * 32 + 31 - Math.clz32(word & -word)];
+      for (let j = 0; j < width; j += 1) allowed[j] |= row[j];
+      if (covered()) return null;
+    }
+  }
+  return allowed;
 }
 
-/** `next[i]` is the first position from `i` on that `keep` marks, or the number of releases. */
-function nextOf(keep) {
-  const next = new Int32Array(keep.length + 1).fill(keep.length);
-  for (let i = keep.length - 1; i >= 0; i -= 1) next[i] = keep[i] ? i : next[i + 1];
+let scratch = new Int32Array(1);
+
+/** The positions in `bits`, oldest first. */
+function listOf(bits) {
+  const list = [];
+  for (let i = 0; i < bits.length; i += 1) {
+    for (let word = bits[i]; word !== 0; word &= word - 1) list.push(i * 32 + 31 - Math.clz32(word & -word));
+  }
+  return list;
+}
+
+/** `next[i]` is the first position from `i` on that is in `bits`, or `count`. */
+function nextOf(bits, count) {
+  const next = new Int32Array(count + 1).fill(count);
+  for (let i = count - 1; i >= 0; i -= 1) next[i] = has(bits, i) ? i : next[i + 1];
   return next;
+}
+
+/** Row `v` holds the positions of `b` that go with `a` at position `v`, requirements of both. */
+function pairRows(catalog, a, b) {
+  if (!catalog.pairs.has(a)) catalog.pairs.set(a, new Map());
+  const known = catalog.pairs.get(a);
+  if (!known.has(b)) {
+    const width = (b.versions.length + 31) >> 5;
+    const wanted = b.users.has(a) ? a.needs.map((needs) => needs.get(b)) : [];
+    const wants = a.users.has(b) ? b.needs.map((needs) => needs.get(a)) : [];
+    known.set(b, a.versions.map((_, v) => {
+      const row = new Int32Array(width);
+      const [from, to] = wanted[v] ?? [0, b.versions.length];
+      for (let w = from; w < to; w += 1) {
+        const back = wants[w];
+        if (!back || (v >= back[0] && v < back[1])) row[w >> 5] |= 1 << (w & 31);
+      }
+      return row;
+    }));
+  }
+  return known.get(b);
+}
+
+/** Whether every package that the release at `at` requires is in `packs`. */
+function isComplete(packs, entry, at) {
+  if (entry.impossible.has(at)) return false;
+  for (const dep of entry.needs[at].keys()) if (!packs.has(dep)) return false;
+  return true;
 }
 
 export class Site {
@@ -31,293 +90,413 @@ export class Site {
     this.packs = new Map();        // entry -> where the package stands
     for (const [key, running] of deployment.packages) {
       const entry = catalog.packages.get(key);
-      this.packs.set(entry, { entry, from: positionOf(entry, running), at: 0, moved: false });
+      const from = positionOf(entry, running);
+      this.packs.set(entry, {
+        entry, from, at: from, moved: false, near: [], pick: -1, forced: false, bits: null, cur: null,
+        changed: 0, singlesOf: -1, nextOf: -1, kindsOf: -1,
+      });
     }
     for (const pack of this.packs.values()) {
-      pack.at = pack.from;
-      pack.near = [...new Set([...pack.entry.deps, ...pack.entry.users])]
-        .map((entry) => this.packs.get(entry)).filter(Boolean);
+      const { entry } = pack;
+      for (const other of new Set([...entry.deps, ...entry.users])) {
+        const near = this.packs.get(other);
+        if (near) pack.near.push({ pack: near, rows: pairRows(catalog, entry, other), back: pairRows(catalog, other, entry) });
+      }
+      pack.alone = !pack.near.length && !entry.deps.size && !entry.impossible.size;
     }
+    this.narrowed = false;
   }
 
   move(pack, to) {
     pack.at = to;
     pack.moved = true;
     this.version += 1;
+    for (const { pack: other } of pack.near) other.singlesOf = -1;
+    if (!this.narrowed || pack.alone) return;
+    pack.bits = new Int32Array(pack.bits.length);
+    pack.changed += 1;
+    pack.count = 0;
+    this.narrow([pack]);
   }
 
   /** A requirement on or of a moved package that does not hold, in words, or null. */
   broken() {
-    for (const pack of this.packs.values()) {
-      if (!pack.moved) continue;
-      const { entry, at } = pack;
-      if (!this.complete(pack, at)) return `${entry.key} ${entry.versions[at]} requires a package that does not run`;
-      const other = pack.near.find((near) => !fits(entry, at, near.entry, near.at));
-      if (other) return `${entry.key} ${entry.versions[at]} does not go with ${other.entry.key} ${other.entry.versions[other.at]}`;
+    for (const { entry, at, moved, near } of this.packs.values()) {
+      if (!moved) continue;
+      const name = `${entry.key} ${entry.versions[at]}`;
+      if (!isComplete(this.packs, entry, at)) return `${name} requires a package that does not run`;
+      const other = near.find(({ pack, rows }) => !has(rows[at], pack.at))?.pack;
+      if (other) return `${name} does not go with ${other.entry.key} ${other.entry.versions[other.at]}`;
     }
     return null;
   }
 
-  /** Whether no requirement ever touches `pack` here. */
-  isAlone({ entry, near }) { return !near.length && !entry.deps.size && !entry.impossible.size; }
-
-  /** Whether every package that the release at `to` requires runs here. */
-  complete({ entry }, to) {
-    if (entry.impossible.has(to)) return false;
-    for (const dep of entry.needs[to].keys()) if (!this.packs.has(dep)) return false;
-    return true;
+  /** The offered newer releases whose requirements all name packages that run here. */
+  offered({ entry, from }) {
+    const bits = new Int32Array((entry.versions.length + 31) >> 5);
+    for (let to = entry.nextOffered[from + 1]; to < entry.versions.length; to = entry.nextOffered[to + 1]) {
+      if (isComplete(this.packs, entry, to)) bits[to >> 5] |= 1 << (to & 31);
+    }
+    return bits;
   }
 
-  /** The offered newer releases of `pack` that fit everything as it stands, as a `next` list. */
+  /** The releases of `pack` that fit everything as it stands, as a list like `nextOffered`. */
   singles(pack) {
-    if (pack.singlesOf !== this.version) {
-      pack.singlesOf = this.version;
-      const { entry, near } = pack;
-      const { nextOffered } = entry;
-      if (this.isAlone(pack)) return pack.singles = nextOffered;
-      const keep = new Uint8Array(entry.versions.length);
-      for (let to = nextOffered[pack.from + 1]; to < keep.length; to = nextOffered[to + 1]) {
-        if (this.complete(pack, to) && near.every((other) => fits(entry, to, other.entry, other.at))) keep[to] = 1;
+    if (pack.alone) return pack.entry.nextOffered;
+    if (pack.singlesOf < 0) {
+      pack.singlesOf = 0;
+      pack.whole ??= this.offered(pack);
+      const bits = pack.whole.slice();
+      for (const { pack: other, back } of pack.near) {
+        const row = back[other.at];
+        for (let i = 0; i < bits.length; i += 1) bits[i] &= row[i];
       }
-      pack.singles = nextOf(keep);
+      pack.singles = nextOf(bits, pack.entry.versions.length);
     }
     return pack.singles;
   }
 
   allows(pack, to) { return !pack.moved && to > pack.from && this.singles(pack)[to] === to; }
 
-  /** The releases of `pack` that some set of upgrades may move to, as a `next` list. It may hold
-   *  a few that no set can use, never the other way round. */
+  /** The releases of `pack` that some set of upgrades may move to, as a list like `nextOffered`.
+   *  It may hold a few that no set can use, never the other way round. */
   candidates(pack) {
-    if (this.candidatesOf !== this.version) {
-      this.candidatesOf = this.version;
-      this.narrow();
+    if (pack.alone) return pack.entry.nextOffered;
+    this.prepare();
+    if (pack.nextOf !== pack.changed) {
+      pack.nextOf = pack.changed;
+      pack.next = nextOf(pack.bits, pack.entry.versions.length);
     }
     return pack.next;
   }
 
-  /** Drops the releases whose requirements nothing here can meet, until no more fall away. */
-  narrow() {
-    const waiting = new Set();
-    for (const pack of this.packs.values()) {
-      const { entry } = pack;
-      const { nextOffered } = entry;
-      if (this.isAlone(pack)) {
-        pack.next = nextOffered;
-        continue;
-      }
-      pack.keep = new Uint8Array(entry.versions.length);
-      if (!pack.moved) {
-        for (let to = nextOffered[pack.from + 1]; to < pack.keep.length; to = nextOffered[to + 1]) {
-          if (this.complete(pack, to)) pack.keep[to] = 1;
-        }
-      }
-      pack.next = nextOf(pack.keep);
-      waiting.add(pack);
+  prepare() {
+    if (this.narrowed) return;
+    this.narrowed = true;
+    const related = [...this.packs.values()].filter((pack) => !pack.alone);
+    for (const pack of related) {
+      pack.whole ??= this.offered(pack);
+      pack.bits = pack.moved ? new Int32Array(pack.whole.length) : pack.whole.slice();
     }
-    for (const pack of waiting) {  // a pack added again while it waits is visited again
+    this.narrow(related);
+  }
+
+  /** Drops the releases that go with no position left to a related package, starting around the
+   *  packages in `changed`, until no more fall away. */
+  narrow(changed) {
+    const waiting = new Set(changed);
+    for (const pack of waiting) {  // a pack added again after its turn gets another
       waiting.delete(pack);
-      if (!this.dropUnmet(pack)) continue;
-      pack.next = nextOf(pack.keep);
-      for (const other of pack.near) waiting.add(other);
-    }
-  }
-
-  dropUnmet(pack) {
-    const { entry, keep, next, near } = pack;
-    const end = keep.length;
-    if (next[0] === end) return false;
-    const reachable = near.map((other) => {      // what each package that requires this one accepts
-      if (!entry.users.has(other.entry)) return null;
-      const steps = new Int32Array(end + 1);
-      const accept = (at) => {
-        const [from, to] = other.entry.needs[at].get(entry) ?? [0, end];
-        steps[from] += 1;
-        steps[to] -= 1;
-      };
-      accept(other.at);
-      for (let at = other.next[0]; at < other.keep.length; at = other.next[at + 1]) accept(at);
-      for (let i = 1; i <= end; i += 1) steps[i] += steps[i - 1];
-      return steps;
-    });
-    let dropped = false;
-    for (let to = next[0]; to < end; to = next[to + 1]) {
-      const met = near.every((other, i) => {
-        if (reachable[i] && reachable[i][to] === 0) return false;
-        const wants = entry.needs[to].get(other.entry);
-        return !wants || (other.at >= wants[0] && other.at < wants[1]) || other.next[wants[0]] < wants[1];
-      });
-      if (!met) { keep[to] = 0; dropped = true; }
-    }
-    return dropped;
-  }
-
-  /** For each candidate position of `pack` a text that two of them share when they fit exactly the
-   *  same positions of every other package: a search needs to try only one of those. */
-  kinds(pack) {
-    if (pack.kindsOf === this.version) return pack.kinds;
-    const next = this.candidates(pack);
-    pack.kindsOf = this.version;
-    pack.kinds = new Map();
-    const { entry, near } = pack;
-    const end = entry.versions.length;
-    const bounds = new Set();      // where what the packages that require this one accept changes
-    for (const other of near) {
-      if (!entry.users.has(other.entry)) continue;
-      const mark = (at) => { for (const bound of other.entry.needs[at].get(entry) ?? []) bounds.add(bound); };
-      mark(other.at);
-      for (let at = other.next[other.from + 1]; at < other.entry.versions.length; at = other.next[at + 1]) mark(at);
-    }
-    let passed = 0;
-    let at = 0;
-    for (let to = next[pack.from + 1]; to < end; to = next[to + 1]) {
-      for (; at <= to; at += 1) if (bounds.has(at)) passed += 1;
-      let kind = `${passed}`;
-      for (const [dep, [from, until]] of entry.needs[to]) {
-        const other = this.packs.get(dep);
-        kind += ` ${dep.key} ${other.at >= from && other.at < until ? '=' : ''}${other.next[from]}-${other.next[until]}`;
+      for (const { pack: other, rows } of pack.near) {
+        if (other.moved) continue;
+        const allowed = allowedBy(pack, pack.bits, rows, other, other.bits);
+        if (!allowed) continue;
+        let dropped = 0;
+        for (let i = 0; i < allowed.length; i += 1) {
+          dropped |= other.bits[i] & ~allowed[i];
+          other.bits[i] &= allowed[i];
+        }
+        if (dropped === 0) continue;
+        other.changed += 1;
+        other.count = undefined;
+        waiting.add(other);
       }
-      pack.kinds.set(to, kind);
     }
-    return pack.kinds;
   }
 
-  /** Of `positions`, the cheapest of each kind, the oldest on a tie. */
-  distinct(pack, positions, cost) {
-    if (positions.length < 2) return positions;
-    const kinds = this.kinds(pack);
-    const kept = new Map();
-    for (const to of positions) {
-      const other = kept.get(kinds.get(to));
-      if (other === undefined || cost(to) < cost(other)) kept.set(kinds.get(to), to);
+  /** Of the positions `list` of `pack`, only the one with the least `cost` among those that go with
+   *  exactly the same positions of every related package: a search needs no other. */
+  distinct(pack, list, cost) {
+    if (list.length < 2) return list;
+    if (pack.kindsOf !== this.version) {
+      pack.kindsOf = this.version;
+      pack.kinds = new Map();
     }
-    return [...kept.values()].sort((a, b) => a - b);
+    const kept = new Map();
+    for (const at of list) {
+      let kind = pack.kinds.get(at);
+      if (kind === undefined) {
+        kind = '';
+        for (const { pack: other, rows } of pack.near) {
+          for (let i = 0; i < other.bits.length; i += 1) {
+            const own = other.at >> 5 === i ? 1 << (other.at & 31) : 0;
+            kind += `${rows[at][i] & (other.bits[i] | own)},`;
+          }
+        }
+        pack.kinds.set(at, kind);
+      }
+      const other = kept.get(kind);
+      if (other === undefined || cost(at) < cost(other)) kept.set(kind, at);
+    }
+    return [...kept.values()];
   }
+
+  /** Puts `pack` at `to` in the set being tried and follows what that rules out or forces
+   *  elsewhere; false when it cannot work. `undo` takes back the latest one, also after a false. */
+  pick(pack, to) {
+    const trail = { pack, others: [] };
+    this.trails.push(trail);
+    const only = new Int32Array(pack.cur.length);
+    only[to >> 5] = 1 << (to & 31);
+    this.change(trail, pack, only, true);
+    this.forced.delete(pack);
+    pack.pick = to;
+    const waiting = new Set([pack]);
+    for (const next of waiting) {  // a pack added again after its turn gets another
+      waiting.delete(next);
+      this.catalog.effort += next.near.length;
+      for (const { pack: other, rows } of next.near) {
+        const allowed = allowedBy(next, next.cur, rows, other, other.cur);
+        if (!allowed) continue;
+        const stays = !next.forced || has(allowed, other.at);
+        if (other.moved) {
+          if (!stays) return false;
+          continue;
+        }
+        let any = 0;
+        let dropped = 0;
+        for (let i = 0; i < allowed.length; i += 1) {
+          any |= other.cur[i] & allowed[i];
+          dropped |= other.cur[i] & ~allowed[i];
+        }
+        if (any === 0 && (other.forced || !stays)) return false;
+        if (dropped === 0 && (other.forced || stays)) continue;
+        this.change(trail, other, other.cur.map((word, i) => word & allowed[i]), other.forced || !stays);
+        waiting.add(other);
+      }
+    }
+    return true;
+  }
+
+  change(trail, pack, cur, forced) {
+    trail.others.push(pack, pack.cur, pack.forced);
+    if (forced && !pack.forced) this.forced.add(pack);
+    pack.cur = cur;
+    pack.forced = forced;
+  }
+
+  undo() {
+    const { pack, others } = this.trails.pop();
+    pack.pick = -1;
+    for (let i = others.length - 3; i >= 0; i -= 3) {
+      const other = others[i];
+      other.cur = others[i + 1];
+      other.forced = others[i + 2];
+      if (other.forced && other.pick < 0) this.forced.add(other);
+      else this.forced.delete(other);
+    }
+  }
+
+  /** Sets up a search and gives the positions of `pack` it may start from. */
+  begin(pack) {
+    this.prepare();
+    this.forced = new Set();       // packages that must still get a position
+    this.trails = [];
+    for (const each of this.packs.values()) {
+      each.cur = each.bits;
+      each.forced = false;
+    }
+    return pack.bits;
+  }
+
+  /** The set that gives every forced package its newest position left, when that fits, or null. */
+  completion(cost, most, paid) {
+    const rest = new Map();
+    let total = cost;
+    for (const pack of this.forced) {
+      const to = listOf(pack.cur).at(-1);
+      rest.set(pack, to);
+      total += paid.cost(pack.entry, to);
+    }
+    if (total > most) return null;
+    for (const [pack, to] of rest) {
+      for (const { pack: other, rows } of pack.near) {
+        const at = other.pick >= 0 ? other.pick : rest.get(other) ?? other.at;
+        if (!has(rows[to], at)) return null;
+      }
+    }
+    return [...this.picked(), ...rest];
+  }
+
+  picked() { return this.trails.map(({ pack }) => [pack, pack.pick]); }
 
   /** The smallest set of upgrades that moves `pack` to a position `wanted` accepts and that may
    *  join the plan together, taking at most `budget` new slots: [[pack, position], ...] or null.
-   *  Among sets of that size, the one with the fewest new slots, then with the oldest versions. */
-  smallestSet(pack, wanted, budget, paid) {
-    if (pack.moved) return null;
-    const next = this.candidates(pack);
-    const targets = [];
-    for (let to = next[pack.from + 1]; to < pack.entry.versions.length; to = next[to + 1]) {
-      if (wanted(to)) targets.push(to);
-    }
-    const roots = this.distinct(pack, targets, (at) => paid.cost(pack.entry, at));
+   *  Among sets of that size, the one with the fewest new slots, then with the oldest versions.
+   *  With `any`, the first set found of whatever size, which is much faster. */
+  smallestSet(pack, wanted, budget, paid, any = false) {
+    if (pack.moved || budget < 0) return null;
+    if (pack.alone) return this.aloneTo(pack, wanted, budget, paid);
+    const { catalog } = this;
+    const impossible = [];
+    const costOf = ({ entry }) => (at) => paid.cost(entry, at);
+    this.prepare();
+    const failed = this.failures(pack, budget);
+    if (failed.size === (pack.count ??= listOf(pack.bits).length)) return null;
+    const open = listOf(this.begin(pack)).filter((at) => wanted(at) && !failed.has(at));
     let best = null;
     let most = budget;             // new slots a set may still take
-    let size = 1;
+    let size = any ? Infinity : 1;
     let larger = Infinity;         // the least size of the sets passed over as too large
-    const search = (chosen, cost) => {
-      if (cost > most || (this.catalog.steps += 1) > MOST_STEPS) return;
-      const forced = this.forced(chosen);
-      if (!forced) return;
-      if (chosen.size + forced.size > size) {
-        larger = Math.min(larger, chosen.size + forced.size);
+    const inOrder = (each, list) => this.distinct(each, list, costOf(each)).sort((a, b) => (any ? b - a : a - b));
+    const search = (cost) => {
+      if ((any && best) || (catalog.steps += 1) > MOST_STEPS) return;
+      const { forced } = this;
+      const spare = size - this.trails.length - forced.size;
+      if (spare < 0) {
+        larger = Math.min(larger, size - spare);
         return;
       }
-      let sure = cost;             // what the forced packages cost at the least
+      let sure = cost;             // what the set costs at the least
       for (const other of forced) if (!paid.targets.has(other.entry)) sure += 1;
       if (sure > most) return;
       if (!forced.size) {
-        best = [...chosen];
+        best = this.picked();
         most = cost - 1;           // from here on, only a cheaper one counts
         return;
       }
+      if (any && (best = this.completion(cost, most, paid))) return;
       let fewest = null;
       let choices = null;
       for (const other of forced) {
-        const open = this.choices(other, chosen, forced, size - chosen.size - forced.size);
-        if (this.passedOver) larger = Math.min(larger, size + 1);
+        const open = listOf(spare > 0 ? other.cur : this.withoutForcing(other));
+        if (spare === 0 && open.length < listOf(other.cur).length) larger = Math.min(larger, size + 1);
         if (!open.length) return;
         if (!choices || open.length < choices.length) { fewest = other; choices = open; }
       }
-      for (const to of this.distinct(fewest, choices, (at) => paid.cost(fewest.entry, at))) {
-        chosen.set(fewest, to);
-        search(chosen, cost + paid.cost(fewest.entry, to));
-        chosen.delete(fewest);
+      for (const at of inOrder(fewest, choices)) {
+        const next = cost + paid.cost(fewest.entry, at);
+        if (next > most) continue;
+        if (this.pick(fewest, at)) search(next);
+        this.undo();
       }
     };
-    while (roots.length && size <= this.packs.size) {
+    do {
       larger = Infinity;
-      for (const to of roots) search(new Map([[pack, to]]), paid.cost(pack.entry, to));
-      if (best || larger === Infinity) break;
+      const roots = open.filter((at) => {
+        const { cost, count } = this.outlook(pack, at, paid);
+        if (count > size && cost <= most) larger = Math.min(larger, count);
+        return count <= size && cost <= most;
+      });
+      for (const at of inOrder(pack, roots)) {
+        const cost = paid.cost(pack.entry, at);
+        if (cost > most) continue;
+        const works = this.pick(pack, at);
+        if (works) search(cost);
+        this.undo();
+        if (!works) impossible.push(at);
+      }
       size = larger;
-    }
+    } while (!best && size <= this.packs.size);
+    if (!best && catalog.steps <= MOST_STEPS) for (const at of open) failed.add(at);
+    if (impossible.length) this.discard(pack, impossible);
     return best;
   }
 
+  /** The positions of `pack` that no set within the budget could reach before. That holds until
+   *  something moves here: each slot paid since lowers what a set costs by at most the one slot it
+   *  takes from the budget, which callers count from the same `Paid`. */
+  failures(pack, budget) {
+    if (pack.failed?.version !== this.version || budget > pack.failed.budget) {
+      pack.failed = { version: this.version, budget, at: new Set() };
+    }
+    pack.failed.budget = budget;
+    return pack.failed.at;
+  }
+
+  /** Takes releases that can never be in a set out of the candidates. */
+  discard(pack, list) {
+    for (const at of list) pack.bits[at >> 5] &= ~(1 << (at & 31));
+    pack.changed += 1;
+    pack.count = undefined;
+    this.narrow([pack]);
+  }
+
+  /** What moving `pack` to `at` costs at the least with the packages it forces straight away, and
+   *  how many packages that moves. */
+  outlook(pack, at, paid) {
+    let cost = paid.cost(pack.entry, at);
+    let count = 1;
+    for (const { pack: other, rows } of pack.near) {
+      if (has(rows[at], other.at)) continue;
+      count += 1;
+      if (other.moved) cost = Infinity;
+      else if (!paid.targets.has(other.entry)) cost += 1;
+    }
+    return { cost, count };
+  }
+
+    aloneTo(pack, wanted, budget, paid) {
+    const { entry, from } = pack;
+    let to = -1;
+    for (let at = entry.nextOffered[from + 1]; at < entry.versions.length; at = entry.nextOffered[at + 1]) {
+      if (wanted(at) && paid.cost(entry, at) <= budget
+        && (to < 0 || paid.cost(entry, at) < paid.cost(entry, to))) to = at;
+    }
+    return to < 0 ? null : [[pack, to]];
+  }
+
+  /** The positions left to `pack` that force no package beyond those forced already. */
+  withoutForcing(pack) {
+    const bits = pack.cur.slice();
+    for (const { pack: other, back } of pack.near) {
+      if (other.pick >= 0 || other.forced) continue;
+      const row = back[other.at];
+      for (let i = 0; i < bits.length; i += 1) bits[i] &= row[i];
+    }
+    return bits;
+  }
+
   /** The set of upgrades that moves `pack` to `to` with the largest sum of `gain(pack, position)`,
-   *  as far as `most` steps of search find it: [[pack, position], ...] or null. */
-  richestSet(pack, to, gain, most) {
-    if (this.candidates(pack)[to] !== to) return null;
+   *  as far as `work.most` steps, and a plan's total `work.effort`, find it. It takes at most
+   *  `budget` new slots. */
+  richestSet(pack, to, gain, budget, paid, work) {
+    this.prepare();
+    if (!has(pack.bits, to) || this.failures(pack, budget).has(to)) return null;
+    if (this.outlook(pack, to, paid).cost > budget) {
+      this.failures(pack, budget).add(to);
+      return null;
+    }
+    if (this.catalog.effort > work.effort) return null;
+    const { catalog } = this;
+    this.begin(pack);
     let best = null;
     let record = -Infinity;
     let steps = 0;
-    const search = (chosen, total) => {
-      if ((steps += 1) > most) return;
-      const forced = this.forced(chosen);
-      if (!forced) return;
+    const search = (total, cost) => {
+      if ((steps += 1) > work.most || catalog.effort > work.effort) return;
+      const { forced } = this;
+      let sure = cost;
+      for (const other of forced) if (!paid.targets.has(other.entry)) sure += 1;
+      if (sure > budget) return;
       if (!forced.size) {
-        if (total > record) { record = total; best = [...chosen]; }
+        if (total > record) { record = total; best = this.picked(); }
         return;
       }
       let fewest = null;
       let choices = null;
-      let hope = total;            // no set from here on gains more
       for (const other of forced) {
-        const open = this.choices(other, chosen, forced, Infinity);
-        if (!open.length) return;
-        hope += open.reduce((top, at) => Math.max(top, gain(other, at)), -Infinity);
+        const open = listOf(other.cur);
         if (!choices || open.length < choices.length) { fewest = other; choices = open; }
       }
-      if (hope <= record && best) return;
+      if (best) {
+        let hope = total;          // no set from here on gains more
+        for (const other of forced) hope += listOf(other.cur).reduce((top, at) => Math.max(top, gain(other, at)), -Infinity);
+        if (hope <= record) return;
+      }
       const ordered = this.distinct(fewest, choices.reverse(), (at) => -gain(fewest, at))
         .sort((a, b) => gain(fewest, b) - gain(fewest, a) || b - a);
       for (const at of ordered) {
-        chosen.set(fewest, at);
-        search(chosen, total + gain(fewest, at));
-        chosen.delete(fewest);
+        if (this.pick(fewest, at)) search(total + gain(fewest, at), cost + paid.cost(fewest.entry, at));
+        this.undo();
       }
     };
-    search(new Map([[pack, to]]), gain(pack, to));
+    const works = this.pick(pack, to);
+    if (works) search(gain(pack, to), paid.cost(pack.entry, to));
+    this.undo();
+    if (!works) this.discard(pack, [to]);
+    else if (!best && steps <= work.most && catalog.effort <= work.effort) this.failures(pack, budget).add(to);
     return best;
-  }
-
-  /** The packages that must move as well once those in `chosen` do, or null when one cannot. */
-  forced(chosen) {
-    const forced = new Set();
-    for (const [pack, to] of chosen) {
-      for (const other of pack.near) {
-        if (chosen.has(other) || fits(pack.entry, to, other.entry, other.at)) continue;
-        if (other.moved) return null;
-        forced.add(other);
-      }
-    }
-    return forced;
-  }
-
-  /** The positions `pack` may move to next to those in `chosen`, oldest first, that force at most
-   *  `spare` packages to move besides those in `forced`; `passedOver` tells whether others force more. */
-  choices(pack, chosen, forced, spare) {
-    const next = this.candidates(pack);
-    const open = [];
-    this.passedOver = false;
-    for (let to = next[pack.from + 1]; to < pack.entry.versions.length; to = next[to + 1]) {
-      let left = spare;
-      for (const other of pack.near) {
-        const at = chosen.get(other);
-        if (fits(pack.entry, to, other.entry, at ?? other.at)) continue;
-        if (at !== undefined || other.moved) { left = null; break; }
-        if (!forced.has(other)) left -= 1;
-      }
-      if (left === null) continue;
-      if (left >= 0) open.push(to);
-      else this.passedOver = true;
-    }
-    return open;
   }
 }
 
-export const ranOut = (catalog) => catalog.steps > MOST_STEPS;

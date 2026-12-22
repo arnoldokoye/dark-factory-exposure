@@ -32,7 +32,7 @@ const PRIOR = 0.5;               // weight of the all-package average in a packa
 const PRICE_ROUNDS = 8;
 const MOST_TARGETS = 2;          // versions of one shared package offered to every deployment
 const MOST_SEARCH = 200;         // steps to find what has to move along with one upgrade
-const MOST_BUNDLES = 4000;       // such searches in one plan
+const MOST_EFFORT = 300_000;     // of that in one plan, in packages looked at; quarters need some 5,000
 const UNITS = 1e6;               // week totals are whole millionths, so sums are exact in any order
 
 const sum = (values) => values.reduce((total, value) => total + value, 0);
@@ -265,10 +265,8 @@ function bundlesOf(site, draft, { price, popular, work }) {
     }
     for (const to of targets) {
       let moves = [[pack, to]];
-      if (!site.isAlone(pack) && !site.allows(pack, to)) {
-        if (work.left <= 0) continue;
-        work.left -= 1;
-        moves = site.richestSet(pack, to, gain, MOST_SEARCH);
+      if (!pack.alone && !site.allows(pack, to)) {
+        moves = site.richestSet(pack, to, gain, draft.left, draft.paid, work);
         if (!moves) continue;
       }
       const value = sum(moves.map(([moved, at]) => gainOf(moved, at)));
@@ -352,7 +350,7 @@ function fill(sites, draft) {
       const open = pack.job.closing;
       if (!open.some((spans) => oldestCloser(site.candidates(pack), pack.from, spans) >= 0)) continue;
       const closes = (at) => open.some((spans) => !covers(spans, at));
-      const moves = site.smallestSet(pack, closes, draft.left, draft.paid);
+      const moves = site.smallestSet(pack, closes, draft.left, draft.paid, true);
       if (moves) draft.take({ site, moves });
     }
   }
@@ -390,6 +388,7 @@ export function planBest(input, catalog = buildCatalog(input)) {
   const { day, slots, deployments, advisories, exposures, plans } = input;
   if (slots === 0) return [];
   catalog.steps = 0;
+  catalog.effort = 0;
   const published = new Map();
   for (const advisory of advisories.values()) {
     const key = packageKey(advisory.ecosystem, advisory.package);
@@ -417,7 +416,10 @@ export function planBest(input, catalog = buildCatalog(input)) {
     for (let t = 0; t < WEEK; t += 1) if (isOpen(input, deployment, day + t)) days.push(t);
     const open = exposures.get(deployment.deployment_id) ?? new Map();
     const site = days[0] === 0 ? new Site(catalog, deployment) : null;
-    if (site) sites.push(site);
+    if (site) {
+      sites.push(site);
+      catalog.sites.set(deployment.deployment_id, site);
+    }
     for (const key of deployment.packages.keys()) {
       const model = models.get(key);
       if (!site && !model.hitting(positionOf(model.entry, deployment.packages.get(key))).length) continue;
@@ -465,7 +467,7 @@ export function planBest(input, catalog = buildCatalog(input)) {
     || byText(a.deployment.deployment_id, b.deployment.deployment_id));
 
   const draft = new Draft(slots);
-  takeBest(sites, draft, { price: prices[0], popular, work: { left: MOST_BUNDLES } });
+  takeBest(sites, draft, { price: prices[0], popular, work: { most: MOST_SEARCH, effort: MOST_EFFORT } });
   fill(sites, draft);
   preventive(sites, draft);
   return draft.upgrades;
