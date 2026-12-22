@@ -12,8 +12,13 @@
 //  4. Announced fixes. When an advisory names a fix that is not released yet, waiting for it closes
 //     everything with one slot instead of two.
 //
+// What a slot already pays for is then used in full: every deployment that gains anything joins it,
+// and so does one that is merely behind, since advisories mostly hit old releases. Slots nothing
+// needs go to such preventive upgrades too.
+//
 // The slots of coming days are not known; the model takes those of the latest plan on the same day
-// of the week, or else the average seen so far. Work is bounded by counts, never by a clock, so a plan is reproducible.
+// of the week, or else the average seen so far. Work is bounded by counts, never by a clock, so a
+// plan is reproducible.
 import { compareVersions, packageKey } from '../versions.js';
 import { buildCatalog, covers, oldestCloser, positionOf, upgradeTo } from './catalog.js';
 import { EXPLOITED_FACTOR, OVERDUE_FACTOR, byText, isOpen } from './common.js';
@@ -70,7 +75,9 @@ function packageModel(entry, advisories, spans, day) {
     if (!hits.has(at)) hits.set(at, rows.filter((row) => covers(row.spans, at)));
     return hits.get(at);
   };
-  return { entry, steps, hitting, newest, jobs: [] };
+  let newestOffered = newest;      // -1 when every release is yanked
+  while (newestOffered >= 0 && entry.nextOffered[newestOffered] !== newestOffered) newestOffered -= 1;
+  return { entry, steps, hitting, newest, newestOffered, jobs: [] };
 }
 
 /** `row` for an exposure that is or falls overdue this week, else `row` itself. The variants, one
@@ -257,6 +264,66 @@ function closes(job, { exposures }, catalog) {
     open?.has(advisory.advisory_id) && oldestCloser(entry, job.from, spans) >= 0);
 }
 
+/** The slots in use: one per upgrade of a `plain` package, one per version of a shared package. */
+class Paid {
+  count = 0;
+  targets = new Map();             // model of a shared package -> its paid positions
+
+  add({ model }, at) {
+    if (!model.entry.shared) this.count += 1;
+    else if (!this.targets.has(model)) this.targets.set(model, new Set());
+    if (!model.entry.shared || this.targets.get(model).has(at)) return;
+    this.targets.get(model).add(at);
+    this.count += 1;
+  }
+
+  of(model) { return [...(this.targets.get(model) ?? [])]; }
+}
+
+/** Gives every job without an upgrade a version that is already paid for when that saves anything
+ *  today, else a free slot: rule 4 leaves none unused while an exposure can be closed. */
+function joinOrFill(jobs, paid, slots) {
+  for (const job of jobs) {
+    if (job.choice >= 0) continue;
+    let most = 0;
+    for (const at of paid.of(job.model)) {
+      const saving = at > job.from ? job.todayAt(at) : 0;
+      if (saving > most) { most = saving; job.choice = at; }
+    }
+    if (job.choice >= 0 || paid.count >= slots) continue;
+    job.choice = job.to;
+    paid.add(job, job.to);
+  }
+}
+
+/** Upgrades of packages that no advisory hits where they run, to a release none hits either: free
+ *  ones along with a paid version, then one slot for each of the most useful, while slots last. */
+function preventive({ day, deployments, ...input }, models, paid, slots) {
+  const upgrades = [];
+  const groups = new Map();        // what one more slot could buy -> { worth, upgrades }
+  for (const deployment of deployments.values()) {
+    if (!isOpen(input, deployment, day)) continue;
+    for (const [key, running] of deployment.packages) {
+      const model = models.get(key);
+      const from = positionOf(model.entry, running);
+      if (model.hitting(from).length) continue;
+      const clean = (at) => at > from && !model.hitting(at).length;
+      const joined = Math.max(-1, ...paid.of(model).filter(clean));
+      if (joined >= 0) {
+        upgrades.push(upgradeTo(model.entry, deployment.deployment_id, joined));
+      } else if (clean(model.newestOffered)) {
+        const upgrade = upgradeTo(model.entry, deployment.deployment_id, model.newestOffered);
+        const buyer = model.entry.shared ? model : upgrade;
+        if (!groups.has(buyer)) groups.set(buyer, { worth: 0, upgrades: [] });
+        groups.get(buyer).worth += deployment.criticality * model.pressure;
+        groups.get(buyer).upgrades.push(upgrade);
+      }
+    }
+  }
+  const useful = [...groups.values()].sort((a, b) => b.worth - a.worth);
+  return [...upgrades, ...useful.slice(0, slots - paid.count).flatMap((group) => group.upgrades)];
+}
+
 export function planBest(input, catalog = buildCatalog(input)) {
   const { day, slots, deployments, advisories, exposures, plans } = input;
   if (slots === 0) return [];
@@ -316,15 +383,10 @@ export function planBest(input, catalog = buildCatalog(input)) {
     || byText(a.model.entry.key, b.model.entry.key));
   takeBest(ranked, slots);
 
-  const paid = new Set();          // `<package key> <position>` of shared slots, or the job itself
-  const slotOf = (job, at) => (job.model.entry.shared ? `${job.model.entry.key} ${at}` : job);
-  for (const job of ranked) if (job.choice >= 0) paid.add(slotOf(job, job.choice));
-  for (const job of ranked) {      // rule 4: a slot stays free only when nothing more can close
-    if (job.choice >= 0 || (paid.size >= slots && !paid.has(slotOf(job, job.to)))) continue;
-    if (paid.size >= slots && job.rank <= 0) continue;       // free to join, but better to wait
-    job.choice = job.to;
-    paid.add(slotOf(job, job.to));
-  }
-  return ranked.filter((job) => job.choice >= 0)
+  const paid = new Paid();
+  for (const job of ranked) if (job.choice >= 0) paid.add(job, job.choice);
+  joinOrFill(ranked, paid, slots);
+  const upgrades = ranked.filter((job) => job.choice >= 0)
     .map((job) => upgradeTo(job.model.entry, job.deployment.deployment_id, job.choice));
+  return [...upgrades, ...preventive(input, models, paid, slots)];
 }

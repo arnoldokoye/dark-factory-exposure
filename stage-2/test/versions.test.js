@@ -49,6 +49,12 @@ test('crane', () => {
   assert.ok(parseVersion('crane', '1.000000001'), 'nine digits with leading zeros');
 });
 
+test('no version belongs to an unknown ecosystem', () => {
+  for (const ecosystem of ['', 'Plain', 'toString', '__proto__', null, undefined]) {
+    assert.equal(parseVersion(ecosystem, '1.0.0'), null);
+  }
+});
+
 test('at most 64 characters', () => {
   const cases = { wren: ['1.0.0-', 'a'], crane: ['1.', 'a'] };
   for (const [ecosystem, [head, fill]] of Object.entries(cases)) {

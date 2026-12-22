@@ -326,6 +326,18 @@ test('start: the upgrade names the release as it was released', () => {
   for (const policy of ['start', 'best']) assert.deepEqual(short(makePlan(input, policy)), ['a crane/x 0:2.00']);
 });
 
+test('best: a paid version takes along deployments that are only behind, and spare slots prevent', () => {
+  const parts = {
+    deployments: [['a', { 'heron/x': '1.0' }], ['b', { 'heron/x': '2.0' }], ['c', { y: '1.0.0' }]],
+    releases: { 'heron/x': ['1.0', '2.0', '2.1'], y: ['1.0.0', '1.1.0'] }, advisories: [['A1', 'heron/x', FIX, 50]],
+  };
+  assert.deepEqual(short(makePlan(world({ ...parts, slots: 1 }), 'best')), ['a heron/x 2.1', 'b heron/x 2.1']);
+  assert.deepEqual(short(makePlan(world({ ...parts, slots: 2 }), 'best')), ['a heron/x 2.1', 'b heron/x 2.1', 'c y 1.1.0']);
+  const known = [...parts.advisories, ['A2', 'y', [{ introduced: '1.1.0', fixed: null }], 0]];
+  assert.deepEqual(short(makePlan(world({ ...parts, slots: 2, advisories: known }), 'best')),
+    ['a heron/x 2.1', 'b heron/x 2.1'], 'never into a release an advisory hits');
+});
+
 test('the checker counts slots and sees yanks and freezes', () => {
   const input = world({
     slots: 1, deployments: [['a', { 'heron/x': '1.0' }], ['b', { 'heron/x': '1.0' }], ['c', { 'heron/x': '1.0' }]],

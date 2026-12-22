@@ -79,10 +79,11 @@ const PARSERS = { plain, wren, heron, crane };
 const MEMO_LIMIT = 50_000;
 const memos = Object.fromEntries(ECOSYSTEMS.map((ecosystem) => [ecosystem, new Map()]));
 
-/** What `text` sorts by in `ecosystem`, or null when it is not one of its versions. */
+/** What `text` sorts by in `ecosystem`, or null when it is not one of its versions
+ *  or there is no such ecosystem. */
 export function parseVersion(ecosystem, text) {
-  if (typeof text !== 'string' || text.length > LONGEST) return null;
-  const memo = memos[ecosystem];
+  const memo = Object.hasOwn(memos, ecosystem) ? memos[ecosystem] : undefined;
+  if (!memo || typeof text !== 'string' || text.length > LONGEST) return null;
   const known = memo.get(text);
   if (known) return known;
   const order = PARSERS[ecosystem](text);
