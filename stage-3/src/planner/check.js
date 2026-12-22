@@ -1,43 +1,59 @@
-// Rules 3 and 4 of spec section 1 with the slots, yanks and freezes of stage 2, checked on a
-// finished plan.
+// Rules 3 and 4 of spec section 1 with the slots, yanks and freezes of stage 2 and the requirements
+// of stage 3, checked on a finished plan.
 import { packageKey } from '../versions.js';
-import { buildCatalog, isOffered, oldestCloser, positionOf, slotKey } from './catalog.js';
+import { Paid, buildCatalog, covers, isOffered, oldestCloser, positionOf } from './catalog.js';
 import { isOpen, pairKey } from './common.js';
+import { Site } from './site.js';
 
 /** Why `upgrades` is not a lawful plan for `input`, or null when it is. */
 export function planProblem(input, upgrades, catalog = buildCatalog(input)) {
   const { day, slots, deployments, advisories, exposures } = input;
-  const taken = new Set();
-  const paid = new Set();
+  catalog.steps = 0;
+  const sites = new Map();
+  const siteOf = (id) => {
+    if (!sites.has(id)) sites.set(id, new Site(catalog, deployments.get(id)));
+    return sites.get(id);
+  };
+  const paid = new Paid();
   for (const upgrade of upgrades) {
     const key = packageKey(upgrade.ecosystem, upgrade.package);
     const pair = pairKey(upgrade.deployment_id, key);
     const deployment = deployments.get(upgrade.deployment_id);
-    const running = deployment?.packages.get(key);
-    if (running === undefined) return `${pair} is not running`;
+    if (!deployment?.packages.has(key)) return `${pair} is not running`;
     if (!isOpen(input, deployment, day)) return `${pair} is outside its windows or frozen`;
-    if (taken.has(pair)) return `${pair} is upgraded twice`;
+    const site = siteOf(upgrade.deployment_id);
     const entry = catalog.packages.get(key);
+    const pack = site.packs.get(entry);
+    if (pack.moved) return `${pair} is upgraded twice`;
     const to = positionOf(entry, upgrade.version);
     if (to === undefined) return `${pair} to an unreleased version`;
     if (!isOffered(entry, to)) return `${pair} to a yanked version`;
-    if (to <= positionOf(entry, running)) return `${pair} to a version that is not newer`;
-    taken.add(pair);
-    paid.add(slotKey(entry, upgrade.deployment_id, to));
+    if (to <= pack.from) return `${pair} to a version that is not newer`;
+    site.move(pack, to);
+    paid.add(entry, to);
   }
-  if (paid.size > slots) return `${paid.size} slots used of ${slots}`;
-  if (paid.size === slots) return null;
-  for (const [deploymentId, open] of exposures) {
-    const deployment = deployments.get(deploymentId);
-    if (!isOpen(input, deployment, day)) continue;
+  if (paid.count > slots) return `${paid.count} slots used of ${slots}`;
+  for (const [id, site] of sites) {
+    const broken = site.broken();
+    if (broken) return `${id}: ${broken}`;
+  }
+  if (paid.count === slots) return null;
+  for (const [id, open] of exposures) {
+    if (!isOpen(input, deployments.get(id), day)) continue;
+    const site = siteOf(id);
+    const closing = new Map();     // package -> the spans of its open exposures that might close
     for (const advisoryId of open.keys()) {
       const { ecosystem, package: name } = advisories.get(advisoryId);
-      const key = packageKey(ecosystem, name);
-      if (taken.has(pairKey(deploymentId, key))) continue;
-      const entry = catalog.packages.get(key);
-      const from = positionOf(entry, deployment.packages.get(key));
-      if (oldestCloser(entry, from, catalog.spans.get(advisoryId)) >= 0) {
-        return `a free slot while ${deploymentId}/${advisoryId} could be closed`;
+      const pack = site.packs.get(catalog.packages.get(packageKey(ecosystem, name)));
+      const spans = catalog.spans.get(advisoryId);
+      if (pack.moved || oldestCloser(site.candidates(pack), pack.from, spans) < 0) continue;
+      if (!closing.has(pack)) closing.set(pack, []);
+      closing.get(pack).push(spans);
+    }
+    for (const [pack, lists] of closing) {
+      const closes = (at) => lists.some((spans) => !covers(spans, at));
+      if (site.smallestSet(pack, closes, slots - paid.count, paid)) {
+        return `a free slot while an exposure of ${pairKey(id, pack.entry.key)} could be closed`;
       }
     }
   }

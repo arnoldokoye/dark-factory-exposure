@@ -272,7 +272,7 @@ function closes(job, { exposures }, catalog) {
   const { entry, hitting } = job.model;
   const open = exposures.get(job.deployment.deployment_id);
   return hitting(job.from).some(({ advisory, spans }) =>
-    open?.has(advisory.advisory_id) && oldestCloser(entry, job.from, spans) >= 0);
+    open?.has(advisory.advisory_id) && oldestCloser(entry.nextOffered, job.from, spans) >= 0);
 }
 
 /** The slots in use: one per upgrade of a `plain` package, one per version of a shared package. */
