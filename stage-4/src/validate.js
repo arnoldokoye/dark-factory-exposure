@@ -494,15 +494,76 @@ export function validateAdvisoryBody(body) {
   });
 }
 
+/** `since` is null when the body has none. */
 export function validateExploitedBody(body) {
-  if (!isPlainObject(body) || !hasExactKeys(body, ['day'])) {
+  if (!isPlainObject(body) || !hasOwn(body, 'day') || !hasOnlyKeys(body, new Set(['day', 'since']))) {
     return fail('invalid exploited body fields');
   }
   const day = toNonNegDay(body.day);
   if (day === null) {
     return fail('day must be a non-negative integer');
   }
-  return ok({ day });
+  if (!hasOwn(body, 'since')) return ok({ day, since: null });
+  const since = toNonNegDay(body.since);
+  if (since === null || since > day) {
+    return fail('since must be an integer from 0 to day');
+  }
+  return ok({ day, since });
+}
+
+/** An amendment of an advisory of `ecosystem`; what it leaves alone is null. */
+export function validateAmendmentBody(body, ecosystem) {
+  if (!isPlainObject(body) || !hasOwn(body, 'day')
+    || !hasOnlyKeys(body, new Set(['day', 'ranges', 'severity']))) {
+    return fail('invalid amendment fields');
+  }
+  if (!hasOwn(body, 'ranges') && !hasOwn(body, 'severity')) {
+    return fail('at least one of ranges or severity is required');
+  }
+  const day = toNonNegDay(body.day);
+  if (day === null) {
+    return fail('day must be a non-negative integer');
+  }
+  let ranges = null;
+  if (hasOwn(body, 'ranges')) {
+    const checked = validateRanges(ecosystem, body.ranges);
+    if (!checked.ok) return checked;
+    ranges = checked.value;
+  }
+  let severity = null;
+  if (hasOwn(body, 'severity')) {
+    severity = toBoundedInt(body.severity, 0, 100);
+    if (severity === null) {
+      return fail('severity must be an integer from 0 to 100');
+    }
+  }
+  return ok({ day, ranges, severity });
+}
+
+export function validateWithdrawalBody(body) {
+  if (!isPlainObject(body) || !hasExactKeys(body, ['day'])) {
+    return fail('invalid withdrawal fields');
+  }
+  const day = toNonNegDay(body.day);
+  return day === null ? fail('day must be a non-negative integer') : ok({ day });
+}
+
+export function validateAcceptanceBody(body) {
+  if (!isPlainObject(body) || !hasExactKeys(body, ['deployment_id', 'advisory_id', 'until', 'day'])) {
+    return fail('invalid acceptance fields');
+  }
+  if (!isValidId(body.deployment_id) || !isValidId(body.advisory_id)) {
+    return fail('invalid deployment_id or advisory_id');
+  }
+  const day = toNonNegDay(body.day);
+  if (day === null) {
+    return fail('day must be a non-negative integer');
+  }
+  const until = toNonNegDay(body.until);
+  if (until === null || until < day) {
+    return fail('until must be a day at least day');
+  }
+  return ok({ deployment_id: body.deployment_id, advisory_id: body.advisory_id, until, day });
 }
 
 const SCAN_ITEM_ALLOWED = new Set(['ecosystem', 'package', 'version']);
@@ -594,7 +655,7 @@ export function validatePlanBody(body) {
   return ok({ day, slots });
 }
 
-const EXPOSURES_QUERY_ALLOWED = new Set(['deployment_id', 'limit', 'after', 'ecosystem', 'as_of']);
+const EXPOSURES_QUERY_ALLOWED = new Set(['deployment_id', 'limit', 'after', 'ecosystem', 'as_of', 'known']);
 
 export function parseAsOfParam(rawValue, floor = 0n, highestDay = 0n) {
   if (typeof rawValue !== 'string' || !AS_OF_RE.test(rawValue)) {
@@ -607,25 +668,40 @@ export function parseAsOfParam(rawValue, floor = 0n, highestDay = 0n) {
   return ok(day);
 }
 
-export function validateAsOfOnlyQuery(searchParams, floor = 0n, highestDay = 0n) {
-  let rawAsOf = null;
-  let seenAsOf = false;
-  for (const [k, v] of searchParams.entries()) {
-    if (k !== 'as_of' || seenAsOf) {
-      return fail('unknown or duplicate query parameter');
-    }
-    seenAsOf = true;
-    rawAsOf = v;
+/** The `as_of` and `known` of a query as days; null when left out. `floors` are the earliest days
+ *  each may name, both at most `highestDay`. */
+function parseReadDays(raw, { asOfFloor = 0n, knownFloor = 0n, highestDay = 0n }) {
+  let asOf = null;
+  if (hasOwn(raw, 'as_of')) {
+    const parsed = parseAsOfParam(raw.as_of, asOfFloor, highestDay);
+    if (!parsed.ok) return parsed;
+    asOf = parsed.value;
   }
-  if (!seenAsOf) {
-    return ok({ asOf: null });
+  if (!hasOwn(raw, 'known')) return ok({ asOf, known: null });
+  if (asOf === null) return fail('known needs as_of');
+  if (!AS_OF_RE.test(raw.known)) {
+    return fail('known must be a non-negative integer without sign or leading zeroes');
   }
-  const parsed = parseAsOfParam(rawAsOf, floor, highestDay);
-  if (!parsed.ok) return parsed;
-  return ok({ asOf: parsed.value });
+  const known = BigInt(raw.known);
+  if (known < asOf || known < knownFloor || known > highestDay) {
+    return fail('known must be between as_of and the highest accepted day');
+  }
+  return ok({ asOf, known });
 }
 
-export function validateExposuresQuery(searchParams, floor = 0n, highestDay = 0n) {
+/** A query that may hold only `as_of` and, `withKnown`, `known`. */
+export function validateReadDaysQuery(searchParams, days, withKnown) {
+  const raw = {};
+  for (const [k, v] of searchParams.entries()) {
+    if (!(k === 'as_of' || (withKnown && k === 'known')) || hasOwn(raw, k)) {
+      return fail('unknown or duplicate query parameter');
+    }
+    raw[k] = v;
+  }
+  return parseReadDays(raw, days);
+}
+
+export function validateExposuresQuery(searchParams, days = {}) {
   const seen = new Set();
   const raw = {};
   for (const [k, v] of searchParams.entries()) {
@@ -665,13 +741,9 @@ export function validateExposuresQuery(searchParams, floor = 0n, highestDay = 0n
     ecosystem = raw.ecosystem;
   }
 
-  let asOf = null;
-  if (hasOwn(raw, 'as_of')) {
-    const parsed = parseAsOfParam(raw.as_of, floor, highestDay);
-    if (!parsed.ok) return parsed;
-    asOf = parsed.value;
-  }
+  const parsed = parseReadDays(raw, days);
+  if (!parsed.ok) return parsed;
 
   const deploymentId = hasOwn(raw, 'deployment_id') ? raw.deployment_id : null;
-  return ok({ deploymentId, limit, after, ecosystem, asOf });
+  return ok({ deploymentId, limit, after, ecosystem, ...parsed.value });
 }

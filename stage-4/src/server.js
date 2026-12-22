@@ -14,17 +14,20 @@ import {
   parseJsonBufferExact,
   sha256Hex,
   stringifyJsonExact,
+  validateAcceptanceBody,
   validateAdvisoryBody,
-  validateAsOfOnlyQuery,
+  validateAmendmentBody,
   validateChangeBody,
   validateExploitedBody,
   validateExposuresQuery,
   validateFreezeBody,
   validatePlanBody,
+  validateReadDaysQuery,
   validateReleaseBody,
   validateResetBody,
   validateScanBody,
   validateTokenBody,
+  validateWithdrawalBody,
   validateYankBody,
 } from './validate.js';
 import { packageKey } from './versions.js';
@@ -110,6 +113,12 @@ function parseRawTarget(rawUrl) {
   return { rawPath, searchParams: new URLSearchParams(rawQuery) };
 }
 
+const ADVISORY_ACTIONS = {
+  exploited: 'post_exploited',
+  amendments: 'post_amendments',
+  withdrawal: 'post_withdrawal',
+};
+
 function matchRoute(method, rawPath) {
   if (rawPath === '/health') {
     return method === 'GET' ? { kind: 'health', idempPath: rawPath } : { kind: 'method_not_allowed' };
@@ -141,6 +150,9 @@ function matchRoute(method, rawPath) {
   if (rawPath === '/advisories') {
     return method === 'POST' ? { kind: 'post_advisories', idempPath: rawPath } : { kind: 'method_not_allowed' };
   }
+  if (rawPath === '/acceptances') {
+    return method === 'POST' ? { kind: 'post_acceptances', idempPath: rawPath } : { kind: 'method_not_allowed' };
+  }
   if (rawPath === '/exposures') {
     return method === 'GET' ? { kind: 'get_exposures', idempPath: rawPath } : { kind: 'method_not_allowed' };
   }
@@ -158,10 +170,10 @@ function matchRoute(method, rawPath) {
       ? { kind: 'get_advisory', id, idempPath: id !== null ? `/advisories/${id}` : rawPath }
       : { kind: 'method_not_allowed' };
   }
-  if (parts.length === 4 && parts[1] === 'advisories' && parts[2].length > 0 && parts[3] === 'exploited') {
+  if (parts.length === 4 && parts[1] === 'advisories' && parts[2].length > 0 && hasOwn(ADVISORY_ACTIONS, parts[3])) {
     const id = safeDecode(parts[2]);
     return method === 'POST'
-      ? { kind: 'post_exploited', id, idempPath: id !== null ? `/advisories/${id}/exploited` : rawPath }
+      ? { kind: ADVISORY_ACTIONS[parts[3]], id, idempPath: id !== null ? `/advisories/${id}/${parts[3]}` : rawPath }
       : { kind: 'method_not_allowed' };
   }
   if (parts.length === 3 && parts[1] === 'deployments' && parts[2].length > 0) {
@@ -186,6 +198,8 @@ function matchRoute(method, rawPath) {
   return { kind: 'not_found' };
 }
 
+const ADVISORY_KINDS = new Set(['get_advisory', ...Object.values(ADVISORY_ACTIONS)]);
+
 const ROUTE_ROLES = {
   post_tokens: new Set(['ops']),
   post_releases: new Set(['feed']),
@@ -193,6 +207,9 @@ const ROUTE_ROLES = {
   post_freezes: new Set(['ops', 'team']),
   post_advisories: new Set(['feed']),
   post_exploited: new Set(['feed']),
+  post_amendments: new Set(['feed']),
+  post_withdrawal: new Set(['feed']),
+  post_acceptances: new Set(['ops', 'team']),
   get_advisory: new Set(['ops']),
   post_scans: new Set(['scanner']),
   get_deployment: new Set(['ops', 'team']),
@@ -230,6 +247,11 @@ export function createApp({ dbPath, planFn = makePlan } = {}) {
       case 'post_freezes': valRes = validateFreezeBody(parsed.value); break;
       case 'post_advisories': valRes = validateAdvisoryBody(parsed.value); break;
       case 'post_exploited': valRes = validateExploitedBody(parsed.value); break;
+      case 'post_amendments':
+        valRes = validateAmendmentBody(parsed.value, state.advisories.get(route.id).ecosystem);
+        break;
+      case 'post_withdrawal': valRes = validateWithdrawalBody(parsed.value); break;
+      case 'post_acceptances': valRes = validateAcceptanceBody(parsed.value); break;
       case 'post_scans': valRes = validateScanBody(parsed.value); break;
       case 'post_changes': valRes = validateChangeBody(parsed.value); break;
       case 'post_plans': valRes = validatePlanBody(parsed.value); break;
@@ -257,7 +279,7 @@ export function createApp({ dbPath, planFn = makePlan } = {}) {
     let response;
     let event = null;
 
-    if (body.day < state.highestDay) {
+    if (route.kind === 'post_scans' ? state.isStaleScan(body.day) : body.day < state.highestDay) {
       status = 409;
       response = errBody('stale_time', 'day is earlier than highest accepted day');
     } else {
@@ -364,6 +386,8 @@ export function createApp({ dbPath, planFn = makePlan } = {}) {
                 likelihood: body.likelihood,
                 published_day: body.day,
                 exploited_day: null,
+                amended_day: null,
+                withdrawn_day: null,
               },
             };
             event = { type: 'advisory', body };
@@ -373,15 +397,82 @@ export function createApp({ dbPath, planFn = makePlan } = {}) {
 
         case 'post_exploited': {
           const adv = state.advisories.get(route.id);
-          if (adv.exploited_day !== null) {
+          if (adv.withdrawn !== null) {
+            status = 409;
+            response = errBody('withdrawn', 'advisory is withdrawn');
+          } else if (adv.exploited_day !== null) {
             status = 409;
             response = errBody('already_exploited', 'advisory already flagged exploited');
+          } else if (body.since !== null && body.since < adv.published_day) {
+            status = 409;
+            response = errBody('before_publication', 'since is earlier than the publication');
           } else {
             status = 200;
             response = {
-              advisory: { ...state.formatAdvisory(adv), exploited_day: body.day },
+              advisory: { ...state.formatAdvisory(adv), exploited_day: body.since ?? body.day },
             };
-            event = { type: 'exploited', advisory_id: route.id, body };
+            event = {
+              type: 'exploited',
+              advisory_id: route.id,
+              body: body.since === null ? { day: body.day } : body,
+            };
+          }
+          break;
+        }
+
+        case 'post_amendments': {
+          const adv = state.advisories.get(route.id);
+          if (adv.withdrawn !== null) {
+            status = 409;
+            response = errBody('withdrawn', 'advisory is withdrawn');
+          } else {
+            status = 200;
+            response = {
+              advisory: {
+                ...state.formatAdvisory(adv),
+                ...(body.ranges === null ? {} : { ranges: body.ranges }),
+                ...(body.severity === null ? {} : { severity: body.severity }),
+                amended_day: body.day,
+              },
+            };
+            const given = Object.entries(body).filter(([, value]) => value !== null);
+            event = { type: 'amendment', advisory_id: route.id, body: Object.fromEntries(given) };
+          }
+          break;
+        }
+
+        case 'post_withdrawal': {
+          const adv = state.advisories.get(route.id);
+          if (adv.withdrawn !== null) {
+            status = 409;
+            response = errBody('withdrawn', 'advisory is withdrawn');
+          } else {
+            status = 200;
+            response = { advisory: { ...state.formatAdvisory(adv), withdrawn_day: body.day } };
+            event = { type: 'withdrawal', advisory_id: route.id, body };
+          }
+          break;
+        }
+
+        case 'post_acceptances': {
+          const dep = state.deployments.get(body.deployment_id);
+          if (!dep || (caller.role === 'team' && dep.team_id !== caller.teamId)) {
+            status = 404;
+            response = errBody('not_found', 'deployment not found');
+          } else if (!state.isExposed(body.deployment_id, body.advisory_id)) {
+            status = 409;
+            response = errBody('not_exposed', 'the deployment has no open exposure to the advisory');
+          } else {
+            status = 201;
+            response = {
+              acceptance: {
+                deployment_id: body.deployment_id,
+                advisory_id: body.advisory_id,
+                from: body.day,
+                until: body.until,
+              },
+            };
+            event = { type: 'acceptance', body };
           }
           break;
         }
@@ -399,18 +490,17 @@ export function createApp({ dbPath, planFn = makePlan } = {}) {
             response = errBody('unknown_release', 'package version has not been released');
           } else {
             const dep = state.deployments.get(route.id);
+            // a late scan leaves what runs now, and the last scan day, to the later one
+            const last = dep.scans.at(-1);
+            const isLast = !last || body.day >= last.day;
             const sortedPkgs = [...body.packages].sort((a, b) =>
               compareStrings(packageKey(a.ecosystem, a.package), packageKey(b.ecosystem, b.package))
             );
             status = 200;
             response = {
               deployment: {
-                deployment_id: dep.deployment_id,
-                team_id: dep.team_id,
-                criticality: dep.criticality,
-                windows: [...dep.windows],
-                packages: sortedPkgs,
-                last_scan_day: body.day,
+                ...state.formatDeployment(dep),
+                ...(isLast ? { packages: sortedPkgs, last_scan_day: body.day } : {}),
               },
             };
             event = { type: 'scan', deployment_id: route.id, body };
@@ -564,7 +654,7 @@ export function createApp({ dbPath, planFn = makePlan } = {}) {
     }
 
     // Step 3: Path IDs
-    if (route.kind === 'get_advisory' || route.kind === 'post_exploited') {
+    if (ADVISORY_KINDS.has(route.kind)) {
       if (route.id === null || !state.advisories.has(route.id)) {
         return sendJson(res, 404, errBody('not_found', 'advisory not found'));
       }
@@ -577,7 +667,7 @@ export function createApp({ dbPath, planFn = makePlan } = {}) {
       if (!dep || (caller.role === 'team' && dep.team_id !== caller.teamId)) {
         return sendJson(res, 404, errBody('not_found', 'deployment not found'));
       }
-      const q = validateAsOfOnlyQuery(searchParams, state.asOfFloor, state.highestDay);
+      const q = validateReadDaysQuery(searchParams, state, false);
       if (!q.ok) {
         return sendJson(res, 422, errBody('validation_failed', q.message));
       }
@@ -590,15 +680,15 @@ export function createApp({ dbPath, planFn = makePlan } = {}) {
     }
 
     if (route.kind === 'get_summary') {
-      const q = validateAsOfOnlyQuery(searchParams, state.asOfFloor, state.highestDay);
+      const q = validateReadDaysQuery(searchParams, state, true);
       if (!q.ok) {
         return sendJson(res, 422, errBody('validation_failed', q.message));
       }
-      return sendJson(res, 200, state.getSummary(q.value.asOf));
+      return sendJson(res, 200, state.getSummary(q.value.asOf, q.value.known));
     }
 
     if (route.kind === 'get_exposures') {
-      const q = validateExposuresQuery(searchParams, state.asOfFloor, state.highestDay);
+      const q = validateExposuresQuery(searchParams, state);
       if (!q.ok) {
         return sendJson(res, 422, errBody('validation_failed', q.message));
       }

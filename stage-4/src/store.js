@@ -13,9 +13,11 @@ import {
   validateResetBody,
 } from './validate.js';
 
-export const EXPORT_FORMAT = 'exposure-stage-3-export';
+export const EXPORT_FORMAT = 'exposure-stage-4-export';
+export const STAGE3_EXPORT_FORMAT = 'exposure-stage-3-export';
 export const STAGE2_EXPORT_FORMAT = 'exposure-stage-2-export';
 export const STAGE1_EXPORT_FORMAT = 'exposure-stage-1-export';
+const FORMATS = [STAGE1_EXPORT_FORMAT, STAGE2_EXPORT_FORMAT, STAGE3_EXPORT_FORMAT, EXPORT_FORMAT];
 export const EXPORT_VERSION = 1;
 const HEX64_RE = /^[0-9a-f]{64}$/;
 
@@ -88,7 +90,6 @@ export class Store {
     this.stmtAllLog = this.db.prepare('SELECT seq, json FROM log ORDER BY seq ASC');
 
     this.resetPayload = null;
-    this.asOfFloor = 0n;
     this.state = new State();
     this.nextSeq = 1;
   }
@@ -105,28 +106,24 @@ export class Store {
       }
     }
     const state = State.fromReset(reset);
-    const rows = this.stmtAllLog.all();
+    const readFloor = (name) => {
+      const row = this.stmtGetMeta.get(name);
+      const floor = row ? toNonNegDay(mustParseExact(row.value)) : 0n;
+      if (floor === null) throw new Error(`corrupt ${name} in store`);
+      return floor;
+    };
+    state.asOfFloor = readFloor('as_of_floor');
+    state.knownFloor = readFloor('known_floor');   // before the log, which it limits
     let lastSeq = 0;
-    for (const row of rows) {
-      const entry = mustParseExact(row.json);
-      state.applyLogEntry(entry, { allowStage2: true, allowStage3: true });
+    for (const row of this.stmtAllLog.iterate()) {
+      state.applyLogEntry(mustParseExact(row.json));
       lastSeq = row.seq;
     }
-
-    let floor = 0n;
-    const floorRow = this.stmtGetMeta.get('as_of_floor');
-    if (floorRow) {
-      const parsedFloor = mustParseExact(floorRow.value);
-      const validFloor = toNonNegDay(parsedFloor);
-      if (validFloor === null || validFloor > state.highestDay) {
-        throw new Error('corrupt as_of_floor in store');
-      }
-      floor = validFloor;
+    if (state.asOfFloor > state.knownFloor || state.knownFloor > state.highestDay) {
+      throw new Error('corrupt history floors in store');
     }
-    state.asOfFloor = floor;
 
     this.resetPayload = reset;
-    this.asOfFloor = floor;
     this.state = state;
     this.nextSeq = lastSeq + 1;
     return state;
@@ -137,25 +134,24 @@ export class Store {
     const seq = this.nextSeq;
     this.stmtInsertLog.run(seq, json);
     this.nextSeq = seq + 1;
-    this.state.applyLogEntry(entry, { allowStage2: true, allowStage3: true });
+    this.state.applyLogEntry(entry);
   }
 
   reset(validatedResetBody) {
     const newState = State.fromReset(validatedResetBody);
-    newState.asOfFloor = 0n;
     const resetJson = stringifyJsonExact(validatedResetBody);
     this.db.exec('BEGIN IMMEDIATE');
     try {
       this.stmtClearLog.run();
       this.stmtSetMeta.run('reset', resetJson);
       this.stmtSetMeta.run('as_of_floor', '0');
+      this.stmtSetMeta.run('known_floor', '0');
       this.db.exec('COMMIT');
     } catch (err) {
       try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
       throw err;
     }
     this.resetPayload = validatedResetBody;
-    this.asOfFloor = 0n;
     this.state = newState;
     this.nextSeq = 1;
   }
@@ -167,7 +163,8 @@ export class Store {
       format: EXPORT_FORMAT,
       version: EXPORT_VERSION,
       reset: this.resetPayload,
-      as_of_floor: this.asOfFloor,
+      as_of_floor: this.state.asOfFloor,
+      known_floor: this.state.knownFloor,
       log,
     };
     const digest = hashCanonical(payload);
@@ -178,15 +175,12 @@ export class Store {
     if (!isPlainObject(doc)) {
       return { ok: false, message: 'invalid export envelope' };
     }
-    const isStage3 = doc.format === EXPORT_FORMAT;
-    const isStage2 = doc.format === STAGE2_EXPORT_FORMAT;
-    const isStage1 = doc.format === STAGE1_EXPORT_FORMAT;
-    if (!isStage3 && !isStage2 && !isStage1) {
+    const stage = FORMATS.indexOf(doc.format) + 1;
+    if (stage === 0) {
       return { ok: false, message: 'unsupported export format or version' };
     }
-    const requiredKeys = isStage3
-      ? ['format', 'version', 'reset', 'as_of_floor', 'log', 'digest']
-      : ['format', 'version', 'reset', 'log', 'digest'];
+    const floorNames = ['as_of_floor', 'known_floor'].slice(0, Math.max(0, stage - 2));
+    const requiredKeys = ['format', 'version', 'reset', ...floorNames, 'log', 'digest'];
     if (!hasExactKeys(doc, requiredKeys)) {
       return { ok: false, message: 'invalid export envelope' };
     }
@@ -201,28 +195,12 @@ export class Store {
       return { ok: false, message: 'export log must be an array' };
     }
 
-    let declaredFloor = null;
-    if (isStage3) {
-      declaredFloor = toNonNegDay(doc.as_of_floor);
-      if (declaredFloor === null) {
-        return { ok: false, message: 'invalid as_of_floor in export' };
-      }
+    const declared = floorNames.map((name) => toNonNegDay(doc[name]));
+    if (declared.includes(null)) {
+      return { ok: false, message: 'invalid history floor in export' };
     }
 
-    const payload = isStage3
-      ? {
-          format: doc.format,
-          version: doc.version,
-          reset: doc.reset,
-          as_of_floor: doc.as_of_floor,
-          log: doc.log,
-        }
-      : {
-          format: doc.format,
-          version: doc.version,
-          reset: doc.reset,
-          log: doc.log,
-        };
+    const { digest: _, ...payload } = doc;
     const expectedDigest = hashCanonical(payload);
     if (doc.digest !== expectedDigest) {
       return { ok: false, message: 'export digest mismatch' };
@@ -240,7 +218,8 @@ export class Store {
     }
 
     const newState = State.fromReset(normReset);
-    const replayOpts = { allowStage2: isStage2 || isStage3, allowStage3: isStage3 };
+    const replayOpts = { allowStage2: stage >= 2, allowStage3: stage >= 3, allowStage4: stage >= 4 };
+    if (stage === 4) [, newState.knownFloor] = declared;
     try {
       for (const entry of doc.log) {
         newState.applyLogEntry(entry, replayOpts);
@@ -249,25 +228,23 @@ export class Store {
       return { ok: false, message: `export replay failed: ${err.message}` };
     }
 
-    let nextFloor;
-    if (isStage3) {
-      if (declaredFloor > newState.highestDay) {
-        return { ok: false, message: 'as_of_floor exceeds highest day in export' };
-      }
-      nextFloor = declaredFloor;
-    } else {
-      nextFloor = newState.highestDay;
+    // an older service kept the past from its own floor on, or not at all, and knew nothing late
+    const { highestDay } = newState;
+    const [asOfFloor = highestDay, knownFloor = highestDay] = declared;
+    if (asOfFloor > knownFloor || knownFloor > highestDay) {
+      return { ok: false, message: 'history floors out of order in export' };
     }
-    newState.asOfFloor = nextFloor;
+    newState.asOfFloor = asOfFloor;
+    newState.knownFloor = knownFloor;
 
     const resetJson = stringifyJsonExact(normReset);
-    const floorJson = stringifyJsonExact(nextFloor);
     const serialized = doc.log.map((e) => stringifyJsonExact(e));
     this.db.exec('BEGIN IMMEDIATE');
     try {
       this.stmtClearLog.run();
       this.stmtSetMeta.run('reset', resetJson);
-      this.stmtSetMeta.run('as_of_floor', floorJson);
+      this.stmtSetMeta.run('as_of_floor', stringifyJsonExact(asOfFloor));
+      this.stmtSetMeta.run('known_floor', stringifyJsonExact(knownFloor));
       for (let i = 0; i < serialized.length; i++) {
         this.stmtInsertLog.run(i + 1, serialized[i]);
       }
@@ -278,7 +255,6 @@ export class Store {
     }
 
     this.resetPayload = normReset;
-    this.asOfFloor = nextFloor;
     this.state = newState;
     this.nextSeq = serialized.length + 1;
     return { ok: true };

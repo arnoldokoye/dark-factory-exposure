@@ -635,7 +635,7 @@ test('makePlan receives plans Map(day -> {day, slots}) preserved across restart 
     assert.equal((await srv.req('POST', '/plans', { token: 'tok-ops', key: 'p1', body: { day: 1, slots: 3 } })).status, 201);
 
     assert.equal(seen[0].size, 0);
-    assert.deepEqual(seen[1].get(0), { day: 0, slots: 7 });
+    assert.deepEqual(seen[1].get(0), { day: 0, slots: 7, upgrades: [] });
 
     const exp = await srv.req('GET', '/_test/export');
     assert.equal(exp.status, 200);
@@ -644,16 +644,16 @@ test('makePlan receives plans Map(day -> {day, slots}) preserved across restart 
     await srv.close();
     srv = await startServer(dbPath, spyPlan);
     assert.equal((await srv.req('POST', '/plans', { token: 'tok-ops', key: 'p2', body: { day: 2, slots: 5 } })).status, 201);
-    assert.deepEqual(seen[2].get(0), { day: 0, slots: 7 });
-    assert.deepEqual(seen[2].get(1), { day: 1, slots: 3 });
+    assert.deepEqual(seen[2].get(0), { day: 0, slots: 7, upgrades: [] });
+    assert.deepEqual(seen[2].get(1), { day: 1, slots: 3, upgrades: [] });
 
     // Reset + import earlier export (which had days 0 and 1 only)
     await srv.req('POST', '/_test/reset', { body: BASE_RESET });
     assert.equal((await srv.req('POST', '/_test/import', { body: exp.json })).status, 204);
     assert.equal((await srv.req('POST', '/plans', { token: 'tok-ops', key: 'p2-imp', body: { day: 2, slots: 9 } })).status, 201);
     assert.equal(seen[3].size, 2);
-    assert.deepEqual(seen[3].get(0), { day: 0, slots: 7 });
-    assert.deepEqual(seen[3].get(1), { day: 1, slots: 3 });
+    assert.deepEqual(seen[3].get(0), { day: 0, slots: 7, upgrades: [] });
+    assert.deepEqual(seen[3].get(1), { day: 1, slots: 3, upgrades: [] });
   } finally {
     await srv.close();
     fs.rmSync(dir, { recursive: true, force: true });

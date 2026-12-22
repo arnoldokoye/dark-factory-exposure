@@ -1,5 +1,10 @@
 import {
-  inside,
+  Episodes,
+  coversNow,
+  insertScan,
+  lastOn,
+} from './history.js';
+import {
   packageKey,
   splitPackageKey,
   versionKey,
@@ -11,7 +16,9 @@ import {
   isPlainObject,
   isValidEcosystem,
   toBoundedInt,
+  validateAcceptanceBody,
   validateAdvisoryBody,
+  validateAmendmentBody,
   validateChangeBody,
   validateExploitedBody,
   validateFreezeBody,
@@ -19,9 +26,12 @@ import {
   validateReleaseBody,
   validateScanBody,
   validateTokenBody,
+  validateWithdrawalBody,
   validateYankBody,
 } from './validate.js';
 
+const LATEST_SCAN = 14n;            // days a scan may be behind the highest accepted day
+const KEPT_VIEWS = 32;              // earlier states of knowledge kept for one deployment
 const SAFE_PLAN_DAY_MAX = 9_000_000_000_000_000n;
 const BIG_BASE = 7_000_000; // exact multiple of 7
 const BIG_PAST = 700_000;   // exact multiple of 7
@@ -36,10 +46,8 @@ export function slaDays(severity) {
   return 180n;
 }
 
-export function exposureWeight(criticality, severity, exploitedDay, fixBy, day) {
-  const multExp = (exploitedDay !== null && exploitedDay <= day) ? 10n : 1n;
-  const multOver = day > fixBy ? 5n : 1n;
-  return BigInt(criticality) * BigInt(severity) * multExp * multOver;
+export function exposureWeight(criticality, severity, exploited, overdue) {
+  return criticality * severity * (exploited ? 10 : 1) * (overdue ? 5 : 1);
 }
 
 function mapBigDay(x, refDay, baseDay) {
@@ -67,39 +75,6 @@ function clampDayAround(x, refDay, baseDay) {
   return diff < 0n ? baseDay - BIG_WINDOW_NUM - 1 : baseDay + BIG_WINDOW_NUM + 1;
 }
 
-function latestSnapshotAtOrBefore(history, day) {
-  let lo = 0;
-  let hi = history.length - 1;
-  let ans = 0;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    if (history[mid].day <= day) {
-      ans = mid;
-      lo = mid + 1;
-    } else {
-      hi = mid - 1;
-    }
-  }
-  return history[ans];
-}
-
-function lastDayAtOrBefore(days, day) {
-  if (!days || days.length === 0) return null;
-  let lo = 0;
-  let hi = days.length - 1;
-  let ans = -1;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    if (days[mid] <= day) {
-      ans = mid;
-      lo = mid + 1;
-    } else {
-      hi = mid - 1;
-    }
-  }
-  return ans >= 0 ? days[ans] : null;
-}
-
 function formatPackagesMap(pkgMap) {
   const pkgKeys = Array.from(pkgMap.keys()).sort(compareStrings);
   return pkgKeys.map((pk) => {
@@ -116,6 +91,8 @@ export class State {
   constructor() {
     this.highestDay = 0n;
     this.asOfFloor = 0n;
+    this.knownFloor = 0n;             // days before it accept no late scan and no `known`
+    this.seq = 0;
     this.teams = new Map();
     this.deployments = new Map();
     this.sortedDeploymentIds = [];
@@ -130,9 +107,7 @@ export class State {
     this.freezes = new Map();         // Map(deployment_id -> [{ from: BigInt, until: BigInt }, ...])
     this.advisories = new Map();
     this.advisoriesByPackage = new Map(); // Map(packageKey -> [adv, ...])
-    this.exposures = new Map();
-    this.sortedExposureKeys = new Map();
-    this.exposureOpenings = new Map(); // Map(depId -> Map(advId -> BigInt[]))
+    this.acceptances = new Map();     // Map(depId -> Map(advId -> [{ from, until }]))
     this.plans = new Map();
     this.idempotency = new Map();
   }
@@ -152,27 +127,19 @@ export class State {
 
     const depIds = [];
     for (const d of reset.deployments) {
-      const emptyPkgs = new Map();
-      const emptyVia = new Map();
-      const initialWins = [...d.windows];
+      const windows = [...d.windows];
       s.deployments.set(d.deployment_id, {
         deployment_id: d.deployment_id,
         team_id: d.team_id,
+        // as of now
         criticality: d.criticality,
-        windows: initialWins,
-        packages: emptyPkgs, // Map(packageKey -> versionText as scanned)
-        via: emptyVia,       // Map(packageKey -> string[] sorted bare top-level package names)
-        last_scan_day: null,
-        history: [
-          {
-            day: -1n,
-            criticality: d.criticality,
-            windows: initialWins,
-            packages: emptyPkgs,
-            via: emptyVia,
-            last_scan_day: null,
-          },
-        ],
+        windows,
+        packages: new Map(), // Map(packageKey -> versionText as scanned)
+        // by moment
+        settings: [{ day: -1n, criticality: d.criticality, windows }],
+        scans: [],           // [{ day, seq, heard, packages, via }], heard: the highest day once accepted
+        episodes: new Episodes(),
+        views: new Map(),    // Map(known -> Episodes) where a later scan changed the past
       });
       depIds.push(d.deployment_id);
     }
@@ -226,35 +193,90 @@ export class State {
     return set.has(versionKey(ecosystem, version));
   }
 
-  _recordDeploymentSnapshot(dep, day) {
-    const snap = {
-      day,
-      criticality: dep.criticality,
-      windows: dep.windows,
-      packages: dep.packages,
-      via: dep.via,
-      last_scan_day: dep.last_scan_day,
-    };
-    const hist = dep.history;
-    if (hist[hist.length - 1].day === day) {
-      hist[hist.length - 1] = snap;
-    } else {
-      hist.push(snap);
+  /** Whether a scan of `day` comes too late. One of the current day or later never does. */
+  isStaleScan(day) {
+    return day < this.highestDay && (day < this.highestDay - LATEST_SCAN || day < this.knownFloor);
+  }
+
+  _deploymentsRunning(pk) {
+    return [...this.deployments.values()].filter((dep) => dep.packages.has(pk));
+  }
+
+  /** The advisory changed on `day`: open and close what follows from that. */
+  _updateAdvisory(adv, day) {
+    const pk = packageKey(adv.ecosystem, adv.package);
+    for (const dep of this._deploymentsRunning(pk)) {
+      dep.episodes.set(adv, coversNow(adv, dep.packages.get(pk)), day);
     }
   }
 
-  _recordOpening(depId, advId, day) {
-    let depMap = this.exposureOpenings.get(depId);
-    if (!depMap) {
-      depMap = new Map();
-      this.exposureOpenings.set(depId, depMap);
+  _addScan(dep, scan) {
+    insertScan(dep.scans, scan);
+    const before = dep.packages;
+    dep.packages = dep.scans.at(-1).packages;
+    if (scan.heard > scan.day) {
+      dep.episodes = Episodes.of(dep.scans, this.advisoriesByPackage);
+      return;
     }
-    let days = depMap.get(advId);
-    if (!days) {
-      depMap.set(advId, [day]);
-    } else if (days[days.length - 1] !== day) {
-      days.push(day);
+    for (const pk of new Set([...before.keys(), ...dep.packages.keys()])) {
+      const version = dep.packages.get(pk);
+      if (version === before.get(pk)) continue;
+      for (const adv of this.advisoriesByPackage.get(pk) ?? []) {
+        dep.episodes.set(adv, coversNow(adv, version), scan.day);
+      }
     }
+  }
+
+  /** Scans and episodes of a deployment as the service knew them at the end of day `known`; null
+   *  is now. Of what can change a day up to `known`, only scans may be accepted after it. */
+  _knownOf(dep, known) {
+    if (known === null || dep.scans.every((scan) => scan.heard <= known)) return dep;
+    let view = dep.views.get(known);
+    if (!view) {
+      const scans = dep.scans.filter((scan) => scan.heard <= known);
+      view = { scans, episodes: Episodes.of(scans, this.advisoriesByPackage) };
+      if (dep.views.size >= KEPT_VIEWS) dep.views.clear();
+      if (known < this.highestDay) dep.views.set(known, view);   // no later request changes it
+    }
+    return view;
+  }
+
+  _acceptedUntil(depId, advId, day) {
+    let highest = null;
+    for (const { from, until } of this.acceptances.get(depId)?.get(advId) ?? []) {
+      if (from <= day && day <= until && (highest === null || until > highest)) highest = until;
+    }
+    return highest;
+  }
+
+  isExposed(depId, advId) {
+    return this.deployments.get(depId).episodes.open.has(advId);
+  }
+
+  /** The exposures of a deployment at the end of `asOf` (null: now) as known at the end of `known`
+   *  (null: now), in no particular order, with the scan they come from. */
+  _exposuresOf(dep, asOf, known) {
+    const day = asOf ?? this.highestDay;
+    const { scans, episodes } = this._knownOf(dep, known);
+    const held = asOf === null ? [...episodes.open.values()] : episodes.on(day);
+    return {
+      scan: lastOn(scans, day),
+      rows: held.map(({ advisory, opened_day: openedDay }) => {
+        const { severity } = lastOn(advisory.revisions, day);
+        const fixBy = openedDay + slaDays(severity);
+        const acceptedUntil = this._acceptedUntil(dep.deployment_id, advisory.advisory_id, day);
+        return {
+          advisory,
+          severity,
+          openedDay,
+          fixBy,
+          exploited: advisory.exploited_day !== null && advisory.exploited_day <= day
+            && (known === null || advisory.flag_day <= known),
+          acceptedUntil,
+          overdue: day > fixBy && acceptedUntil === null,
+        };
+      }),
+    };
   }
 
   _computeVia(packagesMap) {
@@ -315,14 +337,16 @@ export class State {
   }
 
   formatDeployment(d, asOf = null) {
-    const src = asOf === null ? d : latestSnapshotAtOrBefore(d.history, asOf);
+    const day = asOf ?? this.highestDay;
+    const scan = lastOn(d.scans, day);
+    const { criticality, windows } = lastOn(d.settings, day);
     return {
       deployment_id: d.deployment_id,
       team_id: d.team_id,
-      criticality: src.criticality,
-      windows: [...src.windows],
-      packages: formatPackagesMap(src.packages),
-      last_scan_day: src.last_scan_day,
+      criticality,
+      windows: [...windows],
+      packages: scan ? formatPackagesMap(scan.packages) : [],
+      last_scan_day: scan ? scan.day : null,
     };
   }
 
@@ -336,210 +360,61 @@ export class State {
       likelihood: adv.likelihood,
       published_day: adv.published_day,
       exploited_day: adv.exploited_day,
+      amended_day: adv.amended_day,
+      withdrawn_day: adv.withdrawn === null ? null : adv.withdrawn.day,
     };
   }
 
-  _getSortedAdvIds(depId) {
-    let keys = this.sortedExposureKeys.get(depId);
-    if (!keys) {
-      const expMap = this.exposures.get(depId);
-      if (!expMap || expMap.size === 0) return [];
-      keys = Array.from(expMap.keys()).sort(compareStrings);
-      this.sortedExposureKeys.set(depId, keys);
-    }
-    return keys;
-  }
-
-  getExposures({ caller, deploymentId, limit, after, ecosystem = null, asOf = null }) {
+  getExposures({ caller, deploymentId, limit, after, ecosystem = null, asOf = null, known = null }) {
     const depList = deploymentId !== null ? [deploymentId] : this.sortedDeploymentIds;
     const out = [];
-    const afterDep = after ? after[0] : null;
-    const afterAdv = after ? after[1] : null;
-
-    if (asOf === null) {
-      const day = this.highestDay;
-      for (const depId of depList) {
-        if (afterDep !== null && depId < afterDep) continue;
-        const dep = this.deployments.get(depId);
-        if (!dep) continue;
-        if (caller.role === 'team' && dep.team_id !== caller.teamId) continue;
-
-        const expMap = this.exposures.get(depId);
-        if (!expMap || expMap.size === 0) continue;
-
-        const advIds = this._getSortedAdvIds(depId);
-        const sameDep = afterDep !== null && depId === afterDep;
-
-        for (const advId of advIds) {
-          if (sameDep && advId <= afterAdv) continue;
-          const exp = expMap.get(advId);
-          if (ecosystem !== null && exp.ecosystem !== ecosystem) continue;
-          if (out.length === limit) {
-            return { exposures: out, has_more: true };
-          }
-          const adv = this.advisories.get(advId);
-          const via = dep.via.get(packageKey(exp.ecosystem, exp.package));
-          out.push({
-            deployment_id: exp.deployment_id,
-            advisory_id: exp.advisory_id,
-            ecosystem: exp.ecosystem,
-            package: exp.package,
-            version: exp.version,
-            via: via ? [...via] : [],
-            opened_day: exp.opened_day,
-            fix_by: exp.fix_by,
-            exploited: adv.exploited_day !== null,
-            overdue: day > exp.fix_by,
-          });
-        }
-      }
-      return { exposures: out, has_more: false };
-    }
-
-    const pkgCache = new Map();
+    const [afterDep, afterAdv] = after ?? [null, null];
     for (const depId of depList) {
       if (afterDep !== null && depId < afterDep) continue;
       const dep = this.deployments.get(depId);
-      if (!dep) continue;
-      if (caller.role === 'team' && dep.team_id !== caller.teamId) continue;
+      if (!dep || (caller.role === 'team' && dep.team_id !== caller.teamId)) continue;
 
-      const snap = latestSnapshotAtOrBefore(dep.history, asOf);
-      if (snap.packages.size === 0) continue;
-
-      const matched = [];
-      for (const [pk, ver] of snap.packages.entries()) {
-        const cacheKey = `${pk}\0${ver}`;
-        let matchedAdvs = pkgCache.get(cacheKey);
-        if (matchedAdvs === undefined) {
-          const advList = this.advisoriesByPackage.get(pk);
-          if (!advList) {
-            matchedAdvs = null;
-          } else {
-            matchedAdvs = [];
-            for (let i = 0; i < advList.length; i++) {
-              const adv = advList[i];
-              if (ecosystem !== null && adv.ecosystem !== ecosystem) continue;
-              if (adv.published_day > asOf) continue;
-              if (!inside(adv.ecosystem, ver, adv.ranges)) continue;
-              matchedAdvs.push(adv);
-            }
-          }
-          pkgCache.set(cacheKey, matchedAdvs);
-        }
-        if (!matchedAdvs || matchedAdvs.length === 0) continue;
-        for (let i = 0; i < matchedAdvs.length; i++) {
-          matched.push({ adv: matchedAdvs[i], pk, ver });
-        }
-      }
-      if (matched.length === 0) continue;
-
-      matched.sort((a, b) => compareStrings(a.adv.advisory_id, b.adv.advisory_id));
-      const sameDep = afterDep !== null && depId === afterDep;
-      const depOpenings = this.exposureOpenings.get(depId);
-
-      for (let i = 0; i < matched.length; i++) {
-        const { adv, pk, ver } = matched[i];
-        if (sameDep && adv.advisory_id <= afterAdv) continue;
-        if (out.length === limit) {
-          return { exposures: out, has_more: true };
-        }
-        const openedDay = lastDayAtOrBefore(depOpenings ? depOpenings.get(adv.advisory_id) : null, asOf);
-        const fixBy = openedDay + slaDays(adv.severity);
-        const via = snap.via.get(pk);
+      const { scan, rows } = this._exposuresOf(dep, asOf, known);
+      const wanted = rows.filter(({ advisory }) => (ecosystem === null || advisory.ecosystem === ecosystem)
+        && (depId !== afterDep || advisory.advisory_id > afterAdv));
+      wanted.sort((a, b) => compareStrings(a.advisory.advisory_id, b.advisory.advisory_id));
+      for (const row of wanted) {
+        if (out.length === limit) return { exposures: out, has_more: true };
+        const { advisory } = row;
+        const pk = packageKey(advisory.ecosystem, advisory.package);
         out.push({
           deployment_id: depId,
-          advisory_id: adv.advisory_id,
-          ecosystem: adv.ecosystem,
-          package: adv.package,
-          version: ver,
-          via: via ? [...via] : [],
-          opened_day: openedDay,
-          fix_by: fixBy,
-          exploited: adv.exploited_day !== null && adv.exploited_day <= asOf,
-          overdue: asOf > fixBy,
+          advisory_id: advisory.advisory_id,
+          ecosystem: advisory.ecosystem,
+          package: advisory.package,
+          version: scan.packages.get(pk),
+          via: [...scan.via.get(pk)],
+          opened_day: row.openedDay,
+          fix_by: row.fixBy,
+          exploited: row.exploited,
+          overdue: row.overdue,
+          accepted_until: row.acceptedUntil,
         });
       }
     }
-
     return { exposures: out, has_more: false };
   }
 
-  getSummary(asOf = null) {
-    let openExposures = 0;
-    let overdue = 0;
-    let exploitedOpen = 0;
-    let risk = 0n;
-
-    if (asOf === null) {
-      const day = this.highestDay;
-      for (const [depId, expMap] of this.exposures.entries()) {
-        const dep = this.deployments.get(depId);
-        const crit = dep.criticality;
-        for (const [advId, exp] of expMap.entries()) {
-          const adv = this.advisories.get(advId);
-          openExposures++;
-          const isOverdue = day > exp.fix_by;
-          const isExploited = adv.exploited_day !== null;
-          if (isOverdue) overdue++;
-          if (isExploited) exploitedOpen++;
-          risk += exposureWeight(crit, adv.severity, adv.exploited_day, exp.fix_by, day);
-        }
-      }
-      return {
-        day,
-        open_exposures: openExposures,
-        overdue,
-        exploited_open: exploitedOpen,
-        risk,
-      };
-    }
-
-    const pkgCache = new Map();
-    for (const depId of this.sortedDeploymentIds) {
-      const dep = this.deployments.get(depId);
-      const snap = latestSnapshotAtOrBefore(dep.history, asOf);
-      if (snap.packages.size === 0) continue;
-      const crit = snap.criticality;
-      const depOpenings = this.exposureOpenings.get(depId);
-
-      for (const [pk, ver] of snap.packages.entries()) {
-        const cacheKey = `${pk}\0${ver}`;
-        let matchedAdvs = pkgCache.get(cacheKey);
-        if (matchedAdvs === undefined) {
-          const advList = this.advisoriesByPackage.get(pk);
-          if (!advList) {
-            matchedAdvs = null;
-          } else {
-            matchedAdvs = [];
-            for (let i = 0; i < advList.length; i++) {
-              const adv = advList[i];
-              if (adv.published_day > asOf) continue;
-              if (!inside(adv.ecosystem, ver, adv.ranges)) continue;
-              matchedAdvs.push(adv);
-            }
-          }
-          pkgCache.set(cacheKey, matchedAdvs);
-        }
-        if (!matchedAdvs || matchedAdvs.length === 0) continue;
-        for (let i = 0; i < matchedAdvs.length; i++) {
-          const adv = matchedAdvs[i];
-          const openedDay = lastDayAtOrBefore(depOpenings ? depOpenings.get(adv.advisory_id) : null, asOf);
-          const fixBy = openedDay + slaDays(adv.severity);
-          openExposures++;
-          if (asOf > fixBy) overdue++;
-          if (adv.exploited_day !== null && adv.exploited_day <= asOf) exploitedOpen++;
-          risk += exposureWeight(crit, adv.severity, adv.exploited_day, fixBy, asOf);
+  getSummary(asOf = null, known = null) {
+    const day = asOf ?? this.highestDay;
+    const summary = { day, open_exposures: 0, overdue: 0, exploited_open: 0, risk: 0 };
+    for (const dep of this.deployments.values()) {
+      const { criticality } = lastOn(dep.settings, day);
+      for (const row of this._exposuresOf(dep, asOf, known).rows) {
+        summary.open_exposures += 1;
+        if (row.overdue) summary.overdue += 1;
+        if (row.exploited) summary.exploited_open += 1;
+        if (row.acceptedUntil === null) {
+          summary.risk += exposureWeight(criticality, row.severity, row.exploited, row.overdue);
         }
       }
     }
-
-    return {
-      day: asOf,
-      open_exposures: openExposures,
-      overdue,
-      exploited_open: exploitedOpen,
-      risk,
-    };
+    return summary;
   }
 
   /**
@@ -554,6 +429,7 @@ export class State {
 
     const advisories = new Map();
     for (const [id, adv] of this.advisories) {
+      if (adv.withdrawn !== null) continue;
       advisories.set(id, {
         advisory_id: adv.advisory_id,
         ecosystem: adv.ecosystem,
@@ -566,16 +442,28 @@ export class State {
       });
     }
 
+    const toEnd = (x) => clampDayAround(x, day, planDay);
     const exposures = new Map();
-    for (const [depId, expMap] of this.exposures) {
+    for (const [depId, dep] of this.deployments) {
+      if (dep.episodes.open.size === 0) continue;
       const mapped = new Map();
-      for (const [advId, exp] of expMap) {
+      for (const [advId, episode] of dep.episodes.open) {
+        const until = this._acceptedUntil(depId, advId, day);
         mapped.set(advId, {
-          opened_day: toDay(exp.opened_day),
-          fix_by: toDay(exp.fix_by),
+          opened_day: toDay(episode.opened_day),
+          fix_by: toDay(episode.opened_day + slaDays(episode.advisory.severity)),
+          accepted_until: until === null ? null : toEnd(until),
         });
       }
       exposures.set(depId, mapped);
+    }
+
+    const reports = new Map();
+    if (direct) {
+      for (const [depId, dep] of this.deployments) {
+        reports.set(depId, dep.scans.map((scan) => ({
+          day: toDay(scan.day), heard: toDay(scan.heard), packages: scan.packages })));
+      }
     }
 
     const freezes = new Map();
@@ -583,8 +471,8 @@ export class State {
       freezes.set(
         depId,
         list.map((f) => ({
-          from: clampDayAround(f.from, day, planDay),
-          until: clampDayAround(f.until, day, planDay),
+          from: toEnd(f.from),
+          until: toEnd(f.until),
         }))
       );
     }
@@ -593,7 +481,7 @@ export class State {
     if (direct) {
       for (const [d, p] of this.plans) {
         const nd = Number(d);
-        plans.set(nd, { day: nd, slots: p.slots });
+        plans.set(nd, { day: nd, slots: p.slots, upgrades: p.upgrades });
       }
     } else {
       const latestByWd = new Map();
@@ -623,14 +511,16 @@ export class State {
       advisories,
       exposures,
       plans,
+      reports,
     };
   }
 
-  applyEvent(event, { allowStage2 = true, allowStage3 = true } = {}) {
+  applyEvent(event, { allowStage2 = true, allowStage3 = true, allowStage4 = true } = {}) {
     if (!isPlainObject(event) || typeof event.type !== 'string') {
       throw new Error('invalid event object');
     }
 
+    this.seq += 1;
     switch (event.type) {
       case 'token': {
         const v = validateTokenBody(event.body);
@@ -743,11 +633,15 @@ export class State {
           advisory_id: b.advisory_id,
           ecosystem: b.ecosystem,
           package: b.package,
-          ranges: b.ranges.map((r) => ({ introduced: r.introduced, fixed: r.fixed })),
-          severity: b.severity,
           likelihood: b.likelihood,
           published_day: b.day,
           exploited_day: null,
+          flag_day: null,    // the day the exploit was flagged; exploited_day may be earlier
+          amended_day: null,
+          withdrawn: null,   // { day, seq }
+          ranges: b.ranges,  // these two as of now
+          severity: b.severity,
+          revisions: [{ day: b.day, seq: this.seq, ranges: b.ranges, severity: b.severity, hits: new Map() }],
         };
         this.advisories.set(adv.advisory_id, adv);
         const pk = packageKey(adv.ecosystem, adv.package);
@@ -758,28 +652,7 @@ export class State {
         }
         list.push(adv);
 
-        const fixBy = b.day + slaDays(adv.severity);
-        for (const dep of this.deployments.values()) {
-          const ver = dep.packages.get(pk);
-          if (ver !== undefined && inside(adv.ecosystem, ver, adv.ranges)) {
-            let expMap = this.exposures.get(dep.deployment_id);
-            if (!expMap) {
-              expMap = new Map();
-              this.exposures.set(dep.deployment_id, expMap);
-            }
-            expMap.set(adv.advisory_id, {
-              deployment_id: dep.deployment_id,
-              advisory_id: adv.advisory_id,
-              ecosystem: adv.ecosystem,
-              package: adv.package,
-              version: ver,
-              opened_day: b.day,
-              fix_by: fixBy,
-            });
-            this._recordOpening(dep.deployment_id, adv.advisory_id, b.day);
-            this.sortedExposureKeys.delete(dep.deployment_id);
-          }
-        }
+        this._updateAdvisory(adv, b.day);
         if (b.day > this.highestDay) this.highestDay = b.day;
         return;
       }
@@ -792,8 +665,57 @@ export class State {
         if (b.day < this.highestDay) throw new Error('stale exploited event');
         const adv = this.advisories.get(event.advisory_id);
         if (!adv) throw new Error('unknown advisory in exploited event');
+        if (adv.withdrawn !== null) throw new Error('withdrawn advisory in exploited event');
         if (adv.exploited_day !== null) throw new Error('advisory already exploited');
-        adv.exploited_day = b.day;
+        if (b.since !== null) {
+          if (!allowStage4) throw new Error('stage-4 field in older export');
+          if (b.since < adv.published_day) throw new Error('exploited before publication');
+        }
+        adv.exploited_day = b.since ?? b.day;
+        adv.flag_day = b.day;
+        if (b.day > this.highestDay) this.highestDay = b.day;
+        return;
+      }
+
+      case 'amendment':
+      case 'withdrawal': {
+        if (!allowStage4) throw new Error(`${event.type} event not allowed in older export`);
+        const adv = this.advisories.get(event.advisory_id);
+        if (!adv) throw new Error(`unknown advisory in ${event.type} event`);
+        const v = event.type === 'amendment'
+          ? validateAmendmentBody(event.body, adv.ecosystem)
+          : validateWithdrawalBody(event.body);
+        if (!v.ok) throw new Error(`invalid ${event.type} event: ${v.message}`);
+        const b = v.value;
+        if (b.day < this.highestDay) throw new Error(`stale ${event.type} event`);
+        if (adv.withdrawn !== null) throw new Error(`withdrawn advisory in ${event.type} event`);
+        if (event.type === 'amendment') {
+          adv.ranges = b.ranges ?? adv.ranges;
+          adv.severity = b.severity ?? adv.severity;
+          adv.amended_day = b.day;
+          adv.revisions.push({
+            day: b.day, seq: this.seq, ranges: adv.ranges, severity: adv.severity, hits: new Map() });
+        } else {
+          adv.withdrawn = { day: b.day, seq: this.seq };
+        }
+        this._updateAdvisory(adv, b.day);
+        if (b.day > this.highestDay) this.highestDay = b.day;
+        return;
+      }
+
+      case 'acceptance': {
+        if (!allowStage4) throw new Error('acceptance event not allowed in older export');
+        const v = validateAcceptanceBody(event.body);
+        if (!v.ok) throw new Error(`invalid acceptance event: ${v.message}`);
+        const b = v.value;
+        if (b.day < this.highestDay) throw new Error('stale acceptance event');
+        if (!this.deployments.has(b.deployment_id) || !this.isExposed(b.deployment_id, b.advisory_id)) {
+          throw new Error('acceptance event without an open exposure');
+        }
+        if (!this.acceptances.has(b.deployment_id)) this.acceptances.set(b.deployment_id, new Map());
+        const byAdvisory = this.acceptances.get(b.deployment_id);
+        if (!byAdvisory.has(b.advisory_id)) byAdvisory.set(b.advisory_id, []);
+        byAdvisory.get(b.advisory_id).push({ from: b.day, until: b.until });
         if (b.day > this.highestDay) this.highestDay = b.day;
         return;
       }
@@ -810,7 +732,9 @@ export class State {
             }
           }
         }
-        if (b.day < this.highestDay) throw new Error('stale scan event');
+        if (allowStage4 ? this.isStaleScan(b.day) : b.day < this.highestDay) {
+          throw new Error('stale scan event');
+        }
         const dep = this.deployments.get(event.deployment_id);
         if (!dep) throw new Error('unknown deployment in scan event');
         for (const item of b.packages) {
@@ -823,53 +747,9 @@ export class State {
         for (const item of b.packages) {
           nextPkgs.set(packageKey(item.ecosystem, item.package), item.version);
         }
-        const nextVia = this._computeVia(nextPkgs);
-        dep.packages = nextPkgs;
-        dep.via = nextVia;
-        dep.last_scan_day = b.day;
-        this._recordDeploymentSnapshot(dep, b.day);
-
-        const prevExps = this.exposures.get(dep.deployment_id);
-        const nextExps = new Map();
-        for (const [pk, ver] of nextPkgs.entries()) {
-          const advList = this.advisoriesByPackage.get(pk);
-          if (!advList) continue;
-          for (const adv of advList) {
-            if (inside(adv.ecosystem, ver, adv.ranges)) {
-              const existing = prevExps ? prevExps.get(adv.advisory_id) : undefined;
-              if (existing) {
-                nextExps.set(adv.advisory_id, {
-                  deployment_id: dep.deployment_id,
-                  advisory_id: adv.advisory_id,
-                  ecosystem: adv.ecosystem,
-                  package: adv.package,
-                  version: ver,
-                  opened_day: existing.opened_day,
-                  fix_by: existing.fix_by,
-                });
-              } else {
-                nextExps.set(adv.advisory_id, {
-                  deployment_id: dep.deployment_id,
-                  advisory_id: adv.advisory_id,
-                  ecosystem: adv.ecosystem,
-                  package: adv.package,
-                  version: ver,
-                  opened_day: b.day,
-                  fix_by: b.day + slaDays(adv.severity),
-                });
-                this._recordOpening(dep.deployment_id, adv.advisory_id, b.day);
-              }
-            }
-          }
-        }
-
-        if (nextExps.size > 0) {
-          this.exposures.set(dep.deployment_id, nextExps);
-        } else {
-          this.exposures.delete(dep.deployment_id);
-        }
-        this.sortedExposureKeys.delete(dep.deployment_id);
-
+        const heard = b.day > this.highestDay ? b.day : this.highestDay;
+        this._addScan(dep, {
+          day: b.day, seq: this.seq, heard, packages: nextPkgs, via: this._computeVia(nextPkgs) });
         if (b.day > this.highestDay) this.highestDay = b.day;
         return;
       }
@@ -884,7 +764,7 @@ export class State {
         if (!dep) throw new Error('unknown deployment in change event');
         if (hasOwn(b, 'criticality')) dep.criticality = b.criticality;
         if (hasOwn(b, 'windows')) dep.windows = [...b.windows];
-        this._recordDeploymentSnapshot(dep, b.day);
+        dep.settings.push({ day: b.day, criticality: dep.criticality, windows: dep.windows });
         if (b.day > this.highestDay) this.highestDay = b.day;
         return;
       }
@@ -920,7 +800,7 @@ export class State {
             throw new Error('invalid upgrade entry in plan event');
           }
         }
-        this.plans.set(b.day, { day: b.day, slots: b.slots });
+        this.plans.set(b.day, { day: b.day, slots: b.slots, upgrades: event.upgrades });
         if (b.day > this.highestDay) this.highestDay = b.day;
         return;
       }

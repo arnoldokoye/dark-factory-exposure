@@ -12,7 +12,7 @@ import {
   parseJsonBufferExact,
   stringifyJsonExact,
   validateAdvisoryBody,
-  validateAsOfOnlyQuery,
+  validateReadDaysQuery,
   validateChangeBody,
   validateExposuresQuery,
   validateFreezeBody,
@@ -401,20 +401,20 @@ test('Stage 3 validation: release requires, yank rejects requires, and as_of que
     assert.equal(parseAsOfParam(bad, 5n, 10n).ok, false, `expected bad as_of=${JSON.stringify(bad)}`);
   }
 
-  // validateAsOfOnlyQuery
-  assert.deepEqual(validateAsOfOnlyQuery(new URLSearchParams(''), 0n, 10n), { ok: true, value: { asOf: null } });
-  assert.deepEqual(validateAsOfOnlyQuery(new URLSearchParams('as_of=7'), 5n, 10n), { ok: true, value: { asOf: 7n } });
-  assert.equal(validateAsOfOnlyQuery(new URLSearchParams('as_of=7&as_of=7'), 0n, 10n).ok, false);
-  assert.equal(validateAsOfOnlyQuery(new URLSearchParams('foo=bar'), 0n, 10n).ok, false);
-  assert.equal(validateAsOfOnlyQuery(new URLSearchParams('as_of='), 0n, 10n).ok, false);
+  // validateReadDaysQuery
+  assert.deepEqual(validateReadDaysQuery(new URLSearchParams(''), { asOfFloor: 0n, highestDay: 10n }, false), { ok: true, value: { asOf: null, known: null } });
+  assert.deepEqual(validateReadDaysQuery(new URLSearchParams('as_of=7'), { asOfFloor: 5n, highestDay: 10n }, false), { ok: true, value: { asOf: 7n, known: null } });
+  assert.equal(validateReadDaysQuery(new URLSearchParams('as_of=7&as_of=7'), { asOfFloor: 0n, highestDay: 10n }, false).ok, false);
+  assert.equal(validateReadDaysQuery(new URLSearchParams('foo=bar'), { asOfFloor: 0n, highestDay: 10n }, false).ok, false);
+  assert.equal(validateReadDaysQuery(new URLSearchParams('as_of='), { asOfFloor: 0n, highestDay: 10n }, false).ok, false);
 
   // validateExposuresQuery with as_of
-  const qOk = validateExposuresQuery(new URLSearchParams('limit=5&ecosystem=wren&as_of=7'), 5n, 10n);
+  const qOk = validateExposuresQuery(new URLSearchParams('limit=5&ecosystem=wren&as_of=7'), { asOfFloor: 5n, highestDay: 10n });
   assert.equal(qOk.ok, true);
   assert.equal(qOk.value.asOf, 7n);
-  assert.equal(validateExposuresQuery(new URLSearchParams('as_of=4'), 5n, 10n).ok, false);
-  assert.equal(validateExposuresQuery(new URLSearchParams('as_of=11'), 5n, 10n).ok, false);
-  assert.equal(validateExposuresQuery(new URLSearchParams('as_of=5&as_of=6'), 5n, 10n).ok, false);
+  assert.equal(validateExposuresQuery(new URLSearchParams('as_of=4'), { asOfFloor: 5n, highestDay: 10n }).ok, false);
+  assert.equal(validateExposuresQuery(new URLSearchParams('as_of=11'), { asOfFloor: 5n, highestDay: 10n }).ok, false);
+  assert.equal(validateExposuresQuery(new URLSearchParams('as_of=5&as_of=6'), { asOfFloor: 5n, highestDay: 10n }).ok, false);
 });
 
 
