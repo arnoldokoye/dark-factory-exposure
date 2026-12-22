@@ -1,0 +1,33 @@
+{
+  "workspace": "/Users/arnoldokoye/Applications/darkfactory/band-work",
+  "sessions": 3,
+  "models": {
+    "claude-opus-5-6": {
+      "input": 558,
+      "cache_write": 1354917,
+      "cache_read": 54331169,
+      "output": 413838,
+      "first": "2026-12-22T05:59:55.272Z",
+      "last": "2026-12-22T11:51:28.562Z",
+      "sessions": 1
+    },
+    "claude-sonnet-5-6": {
+      "input": 746,
+      "cache_write": 327549,
+      "cache_read": 57226259,
+      "output": 68371,
+      "first": "2026-12-22T05:59:01.409Z",
+      "last": "2026-12-22T11:51:26.002Z",
+      "sessions": 1
+    },
+    "gpt-6.2-sol": {
+      "input": 819489,
+      "cache_write": 0,
+      "cache_read": 75367908,
+      "output": 158199,
+      "first": "2026-12-22T05:59:57.310Z",
+      "last": "2026-12-22T11:51:35.122Z",
+      "sessions": 1
+    }
+  }
+}

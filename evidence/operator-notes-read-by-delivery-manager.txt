@@ -1,0 +1,129 @@
+You are the lead seat for our factory. Build all four stages, coordinating the other seats and keeping every stage in its own complete, buildable folder.
+
+Workspace root: /Users/arnoldokoye/Applications/darkfactory
+Working folder: /Users/arnoldokoye/Applications/darkfactory/starfield-buildathon-2026
+Track: exposure
+Result repository: /Users/arnoldokoye/Applications/darkfactory/band-work/result
+Check outputs: /Users/arnoldokoye/Applications/darkfactory/band-work/checks
+
+Build each stage from its own spec, starting from the previous stage's code. Do not open a later stage's spec, tests or simulator until the stage before it is final, and do not change a stage folder once the next spec is open. Keep every seat busy within the current stage.
+
+Specs: /Users/arnoldokoye/Applications/darkfactory/starfield-buildathon-2026/challenges/exposure/spec/stage-1.md to stage-4.md
+Rules and scoring method: docs/participant-guide.md in the working folder.
+Folder layout in the result repository: stage-1/, stage-2/, stage-3/, stage-4/.
+Read each spec only when its stage starts and build what it asks. Build to the spec, never to the tests.
+Keep earlier stages unchanged. Each service needs its own Dockerfile, RUN.md and source.
+
+How to work:
+- Seats: Delivery Manager (you), Plan Author, Plan Reviewer, Code Author, Code Reviewer. Every handoff carries the complete task and the complete current spec, split into numbered messages if long. Address seats by @handle and get a reply.
+- Commit as you go in the result repository. Never amend, rebase or squash.
+- A stage is final only when all of these hold for one exact commit: the shipped checks pass in isolated mode; a seat that did not write the code has reviewed that commit against the spec, including what the shipped checks never ask; and the seats have estimated the score with that stage's own simulator on several fresh seeds, using the guide's method against their own build of the starting policy, and improved it within the time they have. Matching the starting policy scores zero.
+- Check command, from the working folder: .venv/bin/python -m harness run --track exposure --repo <result repository> --stage N --mode isolated --out <check outputs>/<new name>
+- Save wall-clock time: run independent work in parallel, such as reviewing while checks run. Avoid repeating work another seat has already verified. Run one check at a time, since parallel checks overload this machine (8 GB of memory). Stop containers when done with them.
+- Time limits, Eastern time, read with `date`: stage 1 final by 2:45 AM, stage 2 by 5:00 AM, stage 3 by 6:45 AM, stage 4 by 8:15 AM. If a stage is final early, start the next one. Finishing a later stage beats polishing an earlier one.
+- Hard stop at 8:30 AM. Leave the last finished stage intact, commit nothing half-finished after that, and post a final report: accepted commit per stage, evidence locations, score estimates and known gaps.
+- Never ask the human anything. Resolve questions from the spec within the band, and record any blocker as the stage outcome.
+----
+# Dark Factory: live state (2026-12-22 00:33 ET)
+
+**JUDGED RUN IS LIVE.** Dispatched once 00:27 ET. Do not post in the room or touch stage folders. Hard stop 8:30 AM; package by 10:30; Arnold submits by 11:00.
+- Room "Exposure": id in seats/judged_room.txt. Result repo: band-work/result. Checks: band-work/checks. Log: RUN_LOG.md.
+- Seats: launchers seats/bin, mandates seats/mandates (copy to result/mandates at the end), configs seats/codex-dm, codex-cr, home-pr. Claude seat logs are in ~/.claude/projects/-Users-arnoldokoye-Applications-darkfactory-band-work.
+- Monitor (read-only): `cd seats && python3 tick.py` in background; `python3 watch.py $(cat judged_room.txt) 10` for a quick look.
+- Package drafts and footage: ~/Applications/overnight_1216/darkfactory/package (outside the result repo). Claude makes the video.
+- ~/Applications/overnight_1216/darkfactory/plan is chmod 000 so no seat reads it; restore with chmod 755 after the run.
+- Restart from zero only if the whole run dies before 3:00 AM, same DISPATCH.txt, fresh room and repo, disclosed.
+- Needs Arnold: yes before the GitHub repo goes public; final read of FACTORY.md; submission.
+
+## Older notes (before the run)
+
+Deadline: Tue 2026-12-22 12:00 PM ET (17:00 UTC), extended by organizer email 12-21. Submit by 11:00 AM ET. Only Arnold (team leader) can submit, from the team page. Rules: starfieldlabs.ai/hackathon-rules.
+
+## Done
+- Rules read: KICKOFF_READ.md (this folder). Kit + venv: starfield-buildathon-2026/ (challenges/exposure/spec, test).
+- Toy run (Dec 15): stage 1 passed the official checker 8/8 (band-work/checks/toy-s1). Pipeline and Band seats proven once.
+- Prep (Dec 16-17), all in ~/Applications/overnight_1216/darkfactory/:
+  - kit/kit/mandates/: 5 seat mandates (revised 12-17; backup mandates.bak-2026-12-17/). Model/Effort lines still say <confirm>.
+  - kit/kit/: FACTORY.md, README.md, SUBMISSION_CHECKLIST.md (still says Dec 21 deadline), CLEAN_CONFIG_RUNBOOK.md, precheck.py.
+  - plan/PLAN_STAGES_2-4.md: contracts, spec-only acceptance, 4 copy-ready judged dispatches, schedule, risks.
+  - PRACTICE_1_DISPATCH.txt, BEDTIME_PRACTICE_1.md.
+
+## Not done
+- Practice run 1 never started (band-work/practice-1 has only its first commit).
+- Judged run: nothing. No Exposure stage built.
+- Not done: repo, room.json, usage.json, video, presentation.
+
+## Next
+1. Arnold restarts Claude Code (Opus 5.6). Fill each seat's Model/Effort from its Band Runtime tab.
+2. Preflight: Docker running, disk >= 10 GB (9.3 GB at 21:00), clean seat config per runbook.
+3. Fresh room + fresh result repo; judged dispatch stage 1 from plan/PLAN_STAGES_2-4.md; stages 2-4 overnight.
+4. Morning: harness check, room.json, usage.json, README/FACTORY.md, video, presentation; submit by 11 AM.
+
+Rule: the main Claude session never writes stage code. One dispatch per stage, no steering.
+----
+# Run log: judged run (Dec 22 2026, Eastern time)
+
+Room: Exposure, 6cb1191e-0dc6-44b4-815c-62ce372ae523. Result repo: band-work/result (empty at launch).
+Seats: Delivery Manager gpt-6.2-sol medium; Plan Author claude-opus-5-6 medium; Plan Reviewer gemini-4-neon high; Code Author claude-sonnet-5-6 high; Code Reviewer gpt-6.2-sol high.
+Usage before launch: Claude 31% of 5 h, 59% weekly (00:11); Codex 21% of 5 h, 42% weekly (last reading before 00:01); Gemini not readable.
+
+- 00:23-00:25 Smoke test in a throwaway room: five seats replied, committed and ran Docker; no person needed.
+- 00:27:03 Dispatch sent once to Delivery Manager (DISPATCH.txt, sha1 00700f06).
+- 00:31 Isolated harness warm-up on the old toy service finished (outside the judged repo); runner image is now cached.
+
+## Run 1 replaced; run 2 is the judged run
+- 00:41 Run 1 stopped at stage 1, before any commit. Reason: Codex 5-hour usage rose from 27% to 45% in 11 minutes and would have run out before its 02:13 reset. Files archived outside the workspace.
+- Changes before run 2: Delivery Manager moved to claude-sonnet-5-6 medium; Code Author moved to gemini-4-neon high; mandates gained two-track building, stand-ins for stalled seats, binding review, paired and held-out measurement, a defect ledger and interface screenshots. Dispatch unchanged.
+- 00:49-00:58 Throwaway-room tests. They caught that existing rooms keep old engines and that the Gemini coder was asking the human for permission. Both fixed before launch.
+- 00:58:52 Judged dispatch sent once to Delivery Manager in room 230caa85-98fa-47fc-a46c-b749a6c1a761 (DISPATCH.txt sha1 00700f06). Usage: Claude about 54% of 5 h, 61% weekly; Codex 52% of 5 h.
+__pycache__
+acp.err
+acp_probe.py
+acp_probe2.py
+acp_probe3.py
+acp_probe4.py
+acp_probe5.py
+agy-ca-test
+bin
+code-author.gemini.md
+codex-cr
+codex-dm
+cr.err
+cr.json
+ctl.json
+ctx_ctl.txt
+ctx_seat.txt
+dm.err
+dm.json
+dm_handle.txt
+fix.log
+home-ca
+home-cr
+home-dm
+home-pr
+ids.json
+iso-test
+judged_room.txt
+mandates
+mandates_v1
+old_msgs.json
+probe-claude.sh
+setup.log
+setup_fix.sh
+setup_seats.sh
+setup_v2.sh
+setup_v3.sh
+setup_v4.sh
+smoke3.txt
+smoke4.txt
+smoke_msg.txt
+tick.py
+v2.log
+v3.log
+v4.log
+watch.py
+4c87496 Remove the rating curve and examples from the participant guide
+5e6caf5 Clarify Exposure scoring and simplify the three Toy practice mandates
+d21d7bc Starfield x BAND: Dark Factory kickoff kit
+fatal: your current branch 'main' does not have any commits yet
+Shell cwd was reset to /Users/arnoldokoye/Applications/darkfactory/band-work

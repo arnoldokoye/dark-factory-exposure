@@ -1,0 +1,103 @@
+{
+  "profiles": {
+    "standard": {
+      "all_audited": true,
+      "mean_score": 67.3,
+      "loss_reduction": 413713396
+    },
+    "shared": {
+      "all_audited": true,
+      "mean_score": 75.3,
+      "loss_reduction": 653279456
+    },
+    "staggered": {
+      "all_audited": true,
+      "mean_score": 78.8,
+      "loss_reduction": 750658240
+    }
+  },
+  "quarters": [
+    {
+      "profile": "standard",
+      "seed": 151762982507448,
+      "start_loss": 254326556,
+      "best_loss": 84210478,
+      "audited": true,
+      "score": 66.9,
+      "loss_reduction": 170116078
+    },
+    {
+      "profile": "standard",
+      "seed": 86771608917578,
+      "start_loss": 203111547,
+      "best_loss": 69029803,
+      "audited": true,
+      "score": 66.0,
+      "loss_reduction": 134081744
+    },
+    {
+      "profile": "standard",
+      "seed": 176408554228421,
+      "start_loss": 158903049,
+      "best_loss": 49387475,
+      "audited": true,
+      "score": 68.9,
+      "loss_reduction": 109515574
+    },
+    {
+      "profile": "shared",
+      "seed": 249601633523307,
+      "start_loss": 306775666,
+      "best_loss": 76661208,
+      "audited": true,
+      "score": 75.0,
+      "loss_reduction": 230114458
+    },
+    {
+      "profile": "shared",
+      "seed": 228454290816755,
+      "start_loss": 290093497,
+      "best_loss": 81639090,
+      "audited": true,
+      "score": 71.9,
+      "loss_reduction": 208454407
+    },
+    {
+      "profile": "shared",
+      "seed": 108067191207951,
+      "start_loss": 271605609,
+      "best_loss": 56895018,
+      "audited": true,
+      "score": 79.1,
+      "loss_reduction": 214710591
+    },
+    {
+      "profile": "staggered",
+      "seed": 155546987140309,
+      "start_loss": 206086153,
+      "best_loss": 33824787,
+      "audited": true,
+      "score": 83.6,
+      "loss_reduction": 172261366
+    },
+    {
+      "profile": "staggered",
+      "seed": 205574663385298,
+      "start_loss": 287251002,
+      "best_loss": 45239587,
+      "audited": true,
+      "score": 84.3,
+      "loss_reduction": 242011415
+    },
+    {
+      "profile": "staggered",
+      "seed": 272082661074185,
+      "start_loss": 491229685,
+      "best_loss": 154844226,
+      "audited": true,
+      "score": 68.5,
+      "loss_reduction": 336385459
+    }
+  ],
+  "mean_estimated_score": 73.8
+}

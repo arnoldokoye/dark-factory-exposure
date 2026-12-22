@@ -1,0 +1,121 @@
+{
+  "mode": "node",
+  "revision": "a3c0926b11909a84bf9604882e8797c58eddd591",
+  "held_out": true,
+  "start_boot_s": 0.249,
+  "best_boot_s": 0.214,
+  "reference": {
+    "held_largest_staggered_180d": [
+      {
+        "seed": 94701,
+        "kwargs": {
+          "deployments": 300,
+          "teams": 20,
+          "packages": 85,
+          "advisories": 595,
+          "days": 180,
+          "profile": "staggered"
+        },
+        "loss": 1788894333,
+        "days": 180,
+        "play_s": 86.88,
+        "audit_s": 20.941,
+        "ok": true,
+        "wall_s": 107.821,
+        "calls": 32957,
+        "slowest_s": 0.2879,
+        "op_max_s": {
+          "GET /advisories/{id}": 0.0007,
+          "GET /deployments/{id}": 0.0009,
+          "GET /deployments/{id}?as_of": 0.0036,
+          "GET /exposures": 0.0045,
+          "GET /exposures?as_of": 0.0042,
+          "GET /exposures?as_of&known": 0.0215,
+          "GET /summary": 0.0072,
+          "GET /summary?as_of": 0.0051,
+          "GET /summary?as_of&known": 0.0077,
+          "POST /_test/reset": 0.0062,
+          "POST /acceptances": 0.2879,
+          "POST /advisories": 0.005,
+          "POST /advisories/{id}/amendments": 0.0014,
+          "POST /advisories/{id}/exploited": 0.0011,
+          "POST /advisories/{id}/withdrawal": 0.0013,
+          "POST /deployments/{id}/changes": 0.0014,
+          "POST /deployments/{id}/scans": 0.0404,
+          "POST /freezes": 0.0011,
+          "POST /plans": 0.0217,
+          "POST /releases": 0.0028,
+          "POST /tokens": 0.0007,
+          "POST /yanks": 0.0024
+        }
+      }
+    ]
+  },
+  "candidate": {
+    "held_largest_staggered_180d": [
+      {
+        "seed": 94701,
+        "kwargs": {
+          "deployments": 300,
+          "teams": 20,
+          "packages": 85,
+          "advisories": 595,
+          "days": 180,
+          "profile": "staggered"
+        },
+        "loss": 276749683,
+        "days": 180,
+        "play_s": 70.552,
+        "audit_s": 11.534,
+        "ok": true,
+        "wall_s": 82.086,
+        "calls": 28998,
+        "slowest_s": 0.1466,
+        "op_max_s": {
+          "GET /advisories/{id}": 0.001,
+          "GET /deployments/{id}": 0.0012,
+          "GET /deployments/{id}?as_of": 0.1459,
+          "GET /exposures": 0.0087,
+          "GET /exposures?as_of": 0.0036,
+          "GET /exposures?as_of&known": 0.0222,
+          "GET /summary": 0.0025,
+          "GET /summary?as_of": 0.0025,
+          "GET /summary?as_of&known": 0.0043,
+          "POST /_test/reset": 0.0052,
+          "POST /acceptances": 0.135,
+          "POST /advisories": 0.0061,
+          "POST /advisories/{id}/amendments": 0.0017,
+          "POST /advisories/{id}/exploited": 0.001,
+          "POST /advisories/{id}/withdrawal": 0.0013,
+          "POST /deployments/{id}/changes": 0.0045,
+          "POST /deployments/{id}/scans": 0.1466,
+          "POST /freezes": 0.0009,
+          "POST /plans": 0.0429,
+          "POST /releases": 0.0036,
+          "POST /tokens": 0.0008,
+          "POST /yanks": 0.0016
+        }
+      }
+    ]
+  },
+  "paired": {
+    "held_largest_staggered_180d": {
+      "mean_score": 84.5,
+      "worst_score": 84.5,
+      "lost_to_ref_count": 0,
+      "lost_to_ref": [],
+      "pairs": [
+        {
+          "seed": 94701,
+          "start_loss": 1788894333,
+          "best_loss": 276749683,
+          "start_ok": true,
+          "best_ok": true,
+          "start_slowest_s": 0.2879,
+          "best_slowest_s": 0.1466,
+          "score": 84.5
+        }
+      ]
+    }
+  }
+}
