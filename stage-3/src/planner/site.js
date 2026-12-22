@@ -500,3 +500,5 @@ export class Site {
   }
 }
 
+/** Whether a search stopped at the limit, so that "no set" may not be the whole truth. */
+export const ranOut = (catalog) => catalog.steps > MOST_STEPS;

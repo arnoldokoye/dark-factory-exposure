@@ -400,6 +400,20 @@ test('start: a single upgrade goes to the oldest version that closes and keeps r
   assert.deepEqual(short(makePlan(input, 'start')), ['d wren/libz 2.0.0']);
 });
 
+for (const policy of ['start', 'best']) {
+  test(`${policy}: a shared slot already paid makes room for a set`, () => {
+    // both need api 2.0.0 and libz 1.1.0: the two slots serve them together
+    const parts = { 'wren/api': '1.0.0', 'wren/libz': '1.0.0' };
+    const input = example(2, {
+      deployments: [['d', parts], ['e', parts]], requires: {
+        'wren/api 1.0.0': { 'wren/libz': '- 1.1.0' }, 'wren/api 2.0.0': { 'wren/libz': '1.1.0 2.0.0' },
+      },
+    });
+    assert.deepEqual(short(makePlan(input, policy)).sort(), [
+      'd wren/api 2.0.0', 'd wren/libz 1.1.0', 'e wren/api 2.0.0', 'e wren/libz 1.1.0']);
+  });
+}
+
 test('start: a requirement that is broken between packages that stay is left alone', () => {
   const input = world({
     deployments: [['d', { x: '1.0.0', y: '1.0.0', z: '1.0.0' }]],

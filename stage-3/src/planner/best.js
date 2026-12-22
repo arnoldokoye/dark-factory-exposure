@@ -12,6 +12,10 @@
 //  4. Announced fixes. When an advisory names a fix that is not released yet, waiting for it closes
 //     everything with one slot instead of two.
 //
+//  5. Sets. Requirements may let an upgrade go only together with others of its deployment. What is
+//     ranked is then the whole set, by its value for each slot not paid yet; all deployments whose
+//     sets need the same shared slots gain from them together.
+//
 // What a slot already pays for is then used in full: every deployment that gains anything joins it,
 // and so does one that is merely behind, since advisories mostly hit old releases. Slots nothing
 // needs go to such preventive upgrades too.
@@ -28,6 +32,8 @@ const WEEK = 7;                  // lookahead: every deployment has a window wit
 const EXPLOIT_DELAY = 10;        // days; scale of the delay from publication to first exploit
 const FIX_DELAY = 2;             // days from an advisory to the release of its announced fix
 const LONGEST_LIFE = 40;         // days an upgrade's saving counts at most
+const RENEWAL = 0.5;             // new advisories arrive one by one, so on average half their weight counts
+const PATIENCE = 0.7;            // how far a later slot counts: what is known of it is only an estimate
 const PRIOR = 0.5;               // weight of the all-package average in a package's advisory rate
 const PRICE_ROUNDS = 8;
 const MOST_TARGETS = 2;          // versions of one shared package offered to every deployment
@@ -115,7 +121,7 @@ function jobOf(model, deployment, open, day) {
     const saved = sum(daily) / WEEK;
     const remaining = after.reduce((total, row) => total + row.total, 0) / UNITS / WEEK;
     const life = saved <= 0 ? 1
-      : 1 / (1 / LONGEST_LIFE + model.pressure / saved + remaining / saved / WEEK);
+      : 1 / (1 / LONGEST_LIFE + RENEWAL * model.pressure / saved + remaining / saved / WEEK);
     const result = new Array(WEEK).fill(0);
     let rest = 0;
     for (let t = WEEK - 1; t >= 0; t -= 1) {
@@ -241,7 +247,7 @@ class Draft {
 }
 
 /** What moving `pack` to `at` today adds over leaving it for later. */
-const gainOf = (pack, at) => (pack.job ? pack.job.todayAt(at) - pack.job.waiting : 0);
+const gainOf = (pack, at) => (pack.job ? pack.job.todayAt(at) - PATIENCE * pack.job.waiting : 0);
 
 /** Slot names of a bundle: what it needs paid. */
 const slotsOf = ({ site, moves }) => moves.map(([{ entry }, at]) =>

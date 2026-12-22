@@ -4,6 +4,7 @@ import { planBest } from './best.js';
 import { buildCatalog } from './catalog.js';
 import { planProblem } from './check.js';
 import { withSmallDays } from './common.js';
+import { ranOut } from './site.js';
 import { planStart } from './start.js';
 
 const POLICIES = { start: planStart, best: planBest };
@@ -17,7 +18,10 @@ export function makePlan(given, policy = process.env.PLANNER || 'best') {
   try {
     const upgrades = chosen(input, catalog);
     const problem = planProblem(input, upgrades, catalog);
-    if (problem === null) return upgrades;
+    if (problem === null) {
+      if (ranOut(catalog)) console.error(`planner: day ${given.day}: not every set of upgrades could be checked`);
+      return upgrades;
+    }
     console.error(`planner: day ${given.day}: ${problem}; using the starting policy`);
   } catch (error) {
     console.error(`planner: day ${given.day}: ${error.stack}; using the starting policy`);
