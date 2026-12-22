@@ -4,13 +4,29 @@ import { parseVersion, compareVersions } from './versions.js';
 export const ID_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
 export const PKG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const DIGITS_RE = /^[0-9]+$/;
+const PLAIN_INT_RE = /^-?(0|[1-9][0-9]*)$/;
+const UTF8_STRICT = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 export function isPlainObject(v) {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
 }
 
-export function isSafeInt(v) {
-  return typeof v === 'number' && Number.isSafeInteger(v);
+export function toExactBigInt(v) {
+  if (typeof v === 'bigint') return v;
+  if (typeof v === 'number' && Number.isSafeInteger(v)) return BigInt(v);
+  return null;
+}
+
+export function toNonNegDay(v) {
+  const b = toExactBigInt(v);
+  if (b === null || b < 0n) return null;
+  return b;
+}
+
+export function toBoundedInt(v, min, max) {
+  const b = toExactBigInt(v);
+  if (b === null || b < BigInt(min) || b > BigInt(max)) return null;
+  return Number(b);
 }
 
 export function isNonEmptyString(v) {
@@ -53,7 +69,46 @@ export function compareStrings(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+export function parseJsonTextExact(text) {
+  if (typeof text !== 'string' || text.length === 0) return { ok: false };
+  try {
+    const value = JSON.parse(text, (_k, v, ctx) => {
+      if (typeof v === 'number' && ctx && typeof ctx.source === 'string') {
+        if (PLAIN_INT_RE.test(ctx.source)) {
+          return BigInt(ctx.source);
+        }
+        // Any fractional or exponent JSON number is not an exact integer
+        return Number.NaN;
+      }
+      return v;
+    });
+    return { ok: true, value };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export function parseJsonBufferExact(buf) {
+  if (!buf || buf.length === 0) return { ok: false, message: 'empty JSON body' };
+  let text;
+  try {
+    text = UTF8_STRICT.decode(buf);
+  } catch {
+    return { ok: false, message: 'invalid UTF-8 in request body' };
+  }
+  const parsed = parseJsonTextExact(text);
+  if (!parsed.ok) return { ok: false, message: 'malformed JSON body' };
+  return parsed;
+}
+
+export function stringifyJsonExact(value) {
+  return JSON.stringify(value, (_k, v) => (typeof v === 'bigint' ? JSON.rawJSON(v.toString()) : v));
+}
+
 export function canonicalJson(value) {
+  if (typeof value === 'bigint') {
+    return value.toString();
+  }
   if (value === null || typeof value !== 'object') {
     return JSON.stringify(value);
   }
@@ -133,14 +188,15 @@ export function validateWindows(windows) {
   const seen = new Set();
   const out = [];
   for (const w of windows) {
-    if (!isSafeInt(w) || w < 0 || w > 6) {
+    const n = toBoundedInt(w, 0, 6);
+    if (n === null) {
       return fail('windows entries must be integers from 0 to 6');
     }
-    if (seen.has(w)) {
+    if (seen.has(n)) {
       return fail('windows entries must be distinct');
     }
-    seen.add(w);
-    out.push(w);
+    seen.add(n);
+    out.push(n);
   }
   return ok(out);
 }
@@ -215,7 +271,8 @@ export function validateResetBody(body) {
     if (!isValidId(d.team_id) || !teamIds.has(d.team_id)) {
       return fail('deployment team_id must reference a listed team');
     }
-    if (!isSafeInt(d.criticality) || d.criticality < 1 || d.criticality > 5) {
+    const crit = toBoundedInt(d.criticality, 1, 5);
+    if (crit === null) {
       return fail('criticality must be an integer from 1 to 5');
     }
     const w = validateWindows(d.windows);
@@ -224,7 +281,7 @@ export function validateResetBody(body) {
     normDeps.push({
       deployment_id: d.deployment_id,
       team_id: d.team_id,
-      criticality: d.criticality,
+      criticality: crit,
       windows: w.value,
     });
   }
@@ -252,7 +309,8 @@ export function validateTokenBody(body) {
   if (hasRole === hasTeam) {
     return fail('exactly one of role or team_id is required');
   }
-  if (!isSafeInt(body.day) || body.day < 0) {
+  const day = toNonNegDay(body.day);
+  if (day === null) {
     return fail('day must be a non-negative integer');
   }
   if (!isNonEmptyString(body.token)) {
@@ -262,12 +320,12 @@ export function validateTokenBody(body) {
     if (body.role !== 'feed' && body.role !== 'scanner') {
       return fail('role must be feed or scanner');
     }
-    return ok({ role: body.role, token: body.token, day: body.day });
+    return ok({ role: body.role, token: body.token, day });
   }
   if (!isValidId(body.team_id)) {
     return fail('invalid team_id');
   }
-  return ok({ team_id: body.team_id, token: body.token, day: body.day });
+  return ok({ team_id: body.team_id, token: body.token, day });
 }
 
 export function validateReleaseBody(body) {
@@ -280,10 +338,11 @@ export function validateReleaseBody(body) {
   if (!isValidVersion(body.version)) {
     return fail('invalid version');
   }
-  if (!isSafeInt(body.day) || body.day < 0) {
+  const day = toNonNegDay(body.day);
+  if (day === null) {
     return fail('day must be a non-negative integer');
   }
-  return ok({ package: body.package, version: body.version, day: body.day });
+  return ok({ package: body.package, version: body.version, day });
 }
 
 export function validateAdvisoryBody(body) {
@@ -298,22 +357,25 @@ export function validateAdvisoryBody(body) {
   }
   const ranges = validateRanges(body.ranges);
   if (!ranges.ok) return ranges;
-  if (!isSafeInt(body.severity) || body.severity < 0 || body.severity > 100) {
+  const severity = toBoundedInt(body.severity, 0, 100);
+  if (severity === null) {
     return fail('severity must be an integer from 0 to 100');
   }
-  if (!isSafeInt(body.likelihood) || body.likelihood < 0 || body.likelihood > 1000) {
+  const likelihood = toBoundedInt(body.likelihood, 0, 1000);
+  if (likelihood === null) {
     return fail('likelihood must be an integer from 0 to 1000');
   }
-  if (!isSafeInt(body.day) || body.day < 0) {
+  const day = toNonNegDay(body.day);
+  if (day === null) {
     return fail('day must be a non-negative integer');
   }
   return ok({
     advisory_id: body.advisory_id,
     package: body.package,
     ranges: ranges.value,
-    severity: body.severity,
-    likelihood: body.likelihood,
-    day: body.day,
+    severity,
+    likelihood,
+    day,
   });
 }
 
@@ -321,17 +383,19 @@ export function validateExploitedBody(body) {
   if (!isPlainObject(body) || !hasExactKeys(body, ['day'])) {
     return fail('invalid exploited body fields');
   }
-  if (!isSafeInt(body.day) || body.day < 0) {
+  const day = toNonNegDay(body.day);
+  if (day === null) {
     return fail('day must be a non-negative integer');
   }
-  return ok({ day: body.day });
+  return ok({ day });
 }
 
 export function validateScanBody(body) {
   if (!isPlainObject(body) || !hasExactKeys(body, ['day', 'packages'])) {
     return fail('invalid scan body fields');
   }
-  if (!isSafeInt(body.day) || body.day < 0) {
+  const day = toNonNegDay(body.day);
+  if (day === null) {
     return fail('day must be a non-negative integer');
   }
   if (!Array.isArray(body.packages)) {
@@ -355,7 +419,7 @@ export function validateScanBody(body) {
     seen.add(item.package);
     packages.push({ package: item.package, version: item.version });
   }
-  return ok({ day: body.day, packages });
+  return ok({ day, packages });
 }
 
 const CHANGE_ALLOWED = new Set(['day', 'criticality', 'windows']);
@@ -372,15 +436,17 @@ export function validateChangeBody(body) {
   if (!hasCrit && !hasWin) {
     return fail('at least one of criticality or windows is required');
   }
-  if (!isSafeInt(body.day) || body.day < 0) {
+  const day = toNonNegDay(body.day);
+  if (day === null) {
     return fail('day must be a non-negative integer');
   }
-  const out = { day: body.day };
+  const out = { day };
   if (hasCrit) {
-    if (!isSafeInt(body.criticality) || body.criticality < 1 || body.criticality > 5) {
+    const crit = toBoundedInt(body.criticality, 1, 5);
+    if (crit === null) {
       return fail('criticality must be an integer from 1 to 5');
     }
-    out.criticality = body.criticality;
+    out.criticality = crit;
   }
   if (hasWin) {
     const w = validateWindows(body.windows);
@@ -394,13 +460,15 @@ export function validatePlanBody(body) {
   if (!isPlainObject(body) || !hasExactKeys(body, ['day', 'slots'])) {
     return fail('invalid plan body fields');
   }
-  if (!isSafeInt(body.day) || body.day < 0) {
+  const day = toNonNegDay(body.day);
+  if (day === null) {
     return fail('day must be a non-negative integer');
   }
-  if (!isSafeInt(body.slots) || body.slots < 0 || body.slots > 1000) {
+  const slots = toBoundedInt(body.slots, 0, 1000);
+  if (slots === null) {
     return fail('slots must be an integer from 0 to 1000');
   }
-  return ok({ day: body.day, slots: body.slots });
+  return ok({ day, slots });
 }
 
 const EXPOSURES_QUERY_ALLOWED = new Set(['deployment_id', 'limit', 'after']);
@@ -422,7 +490,7 @@ export function validateExposuresQuery(searchParams) {
       return fail('limit must be an integer from 1 to 500');
     }
     const n = Number(raw.limit);
-    if (!isSafeInt(n) || n < 1 || n > 500) {
+    if (!Number.isSafeInteger(n) || n < 1 || n > 500) {
       return fail('limit must be an integer from 1 to 500');
     }
     limit = n;

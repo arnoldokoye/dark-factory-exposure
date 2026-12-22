@@ -653,3 +653,198 @@ test('makePlan receives plans Map(day -> {day, slots}) preserved across restart 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('exact arbitrary-precision days across fix_by, plans, summary, restart, and export/import (Finding #2)', async () => {
+  const { dir, dbPath } = tmpDb();
+  let srv = await startServer(dbPath);
+  try {
+    await srv.req('POST', '/_test/reset', { body: BASE_RESET });
+
+    const openDay = '9007199254740989';
+    const expectedFixBy = '9007199254741019';
+    const overdueDay = '9007199254741020'; // 9007199254741020 % 7 === 4 -> d1-a window [1, 4]
+    const hugeDay = '1000000000000000000000000000000000000000'; // 10^39
+
+    assert.equal((await srv.req('POST', '/releases', {
+      token: 'tok-feed', key: 'r1', rawBody: '{"package":"libz","version":"1.0.0","day":0}',
+    })).status, 201);
+    assert.equal((await srv.req('POST', '/releases', {
+      token: 'tok-feed', key: 'r2', rawBody: '{"package":"libz","version":"1.1.0","day":0}',
+    })).status, 201);
+    assert.equal((await srv.req('POST', '/advisories', {
+      token: 'tok-feed', key: 'a1',
+      rawBody: `{"advisory_id":"A70","package":"libz","ranges":[{"introduced":"1.0.0","fixed":"1.1.0"}],"severity":70,"likelihood":100,"day":${openDay}}`,
+    })).status, 201);
+    assert.equal((await srv.req('POST', '/deployments/d1-a/scans', {
+      token: 'tok-scan', key: 's1',
+      rawBody: `{"day":${openDay},"packages":[{"package":"libz","version":"1.0.0"}]}`,
+    })).status, 200);
+
+    // Raw text check: exact JSON integer without IEEE-754 rounding!
+    const expRes = await srv.req('GET', '/exposures?deployment_id=d1-a', { token: 'tok-ops' });
+    assert.equal(expRes.status, 200);
+    assert.match(expRes.text, new RegExp(`"opened_day":${openDay}`));
+    assert.match(expRes.text, new RegExp(`"fix_by":${expectedFixBy}`));
+    assert.match(expRes.text, /"overdue":false/);
+
+    // Plan on overdueDay (9007199254741020 % 7 === 4 -> d1-a window!)
+    const planRes = await srv.req('POST', '/plans', {
+      token: 'tok-ops', key: 'pl-big',
+      rawBody: `{"day":${overdueDay},"slots":1}`,
+    });
+    assert.equal(planRes.status, 201);
+    assert.match(planRes.text, new RegExp(`"day":${overdueDay}`));
+    assert.deepEqual(planRes.json.plan.upgrades, [
+      { deployment_id: 'd1-a', package: 'libz', version: '1.1.0' },
+    ]);
+
+    // Summary shows overdue=1 and exact risk = crit 2 * sev 70 * overdue 5 = 700
+    const sumRes = await srv.req('GET', '/summary', { token: 'tok-ops' });
+    assert.equal(sumRes.status, 200);
+    assert.match(sumRes.text, new RegExp(`"day":${overdueDay}`));
+    assert.equal(sumRes.json.overdue, 1);
+    assert.equal(sumRes.json.risk, 700);
+
+    // Even 10^39 works losslessly
+    const hugeRel = await srv.req('POST', '/releases', {
+      token: 'tok-feed', key: 'r-huge',
+      rawBody: `{"package":"libz","version":"2.0.0","day":${hugeDay}}`,
+    });
+    assert.equal(hugeRel.status, 201);
+    assert.match(hugeRel.text, new RegExp(`"day":${hugeDay}`));
+
+    // Export, restart, and import preserve exact BigInt values
+    const exported = await srv.req('GET', '/_test/export');
+    assert.equal(exported.status, 200);
+    assert.match(exported.text, new RegExp(hugeDay));
+
+    await srv.close();
+    srv = await startServer(dbPath);
+    const afterRestart = await srv.req('GET', '/exposures?deployment_id=d1-a', { token: 'tok-ops' });
+    assert.match(afterRestart.text, new RegExp(`"fix_by":${expectedFixBy}`));
+    assert.match(afterRestart.text, /"overdue":true/);
+
+    await srv.req('POST', '/_test/reset', { body: BASE_RESET });
+    const imp = await srv.req('POST', '/_test/import', { rawBody: exported.text });
+    assert.equal(imp.status, 204);
+    const afterImport = await srv.req('GET', '/summary', { token: 'tok-ops' });
+    assert.match(afterImport.text, new RegExp(`"day":${hugeDay}`));
+  } finally {
+    await srv.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('routing preserves literal and percent-encoded dot-segment IDs . and .. (Finding #3)', async () => {
+  const { dir, dbPath } = tmpDb();
+  const srv = await startServer(dbPath);
+  const { port } = srv.app.server.address();
+  const rawReq = (method, rawPath, headers = {}, bodyStr = null) =>
+    new Promise((resolve, reject) => {
+      const http = globalThis.__httpMod;
+      const req = http.request({ host: '127.0.0.1', port, method, path: rawPath, headers }, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          resolve({ status: res.statusCode, json: text ? JSON.parse(text) : null });
+        });
+      });
+      req.on('error', reject);
+      if (bodyStr !== null) req.write(bodyStr);
+      req.end();
+    });
+  globalThis.__httpMod = await import('node:http');
+  try {
+    const dotReset = {
+      teams: [{ team_id: '.', token: 'tok-dot' }],
+      deployments: [
+        { deployment_id: '.', team_id: '.', criticality: 3, windows: [0] },
+        { deployment_id: '..', team_id: '.', criticality: 4, windows: [1] },
+      ],
+      feed_token: 'tok-f',
+      scanner_token: 'tok-s',
+      ops_token: 'tok-o',
+    };
+    assert.equal((await srv.req('POST', '/_test/reset', { body: dotReset })).status, 204);
+    assert.equal((await srv.req('POST', '/releases', {
+      token: 'tok-f', key: 'r1', body: { package: 'libz', version: '1.0.0', day: 0 },
+    })).status, 201);
+
+    for (const id of ['.', '..']) {
+      assert.equal((await srv.req('POST', '/advisories', {
+        token: 'tok-f',
+        key: `adv-${id}`,
+        body: {
+          advisory_id: id,
+          package: 'libz',
+          ranges: [{ introduced: '1.0.0', fixed: null }],
+          severity: 50,
+          likelihood: 100,
+          day: 0,
+        },
+      })).status, 201);
+    }
+
+    for (const [seg, id] of [['.', '.'], ['%2E', '.'], ['..', '..'], ['%2E%2E', '..']]) {
+      const gd = await rawReq('GET', `/deployments/${seg}`, { Authorization: 'Bearer tok-o' });
+      assert.equal(gd.status, 200, `GET /deployments/${seg}`);
+      assert.equal(gd.json.deployment.deployment_id, id);
+
+      const ga = await rawReq('GET', `/advisories/${seg}`, { Authorization: 'Bearer tok-o' });
+      assert.equal(ga.status, 200, `GET /advisories/${seg}`);
+      assert.equal(ga.json.advisory.advisory_id, id);
+
+      const scBody = JSON.stringify({ day: 1, packages: [{ package: 'libz', version: '1.0.0' }] });
+      const sc = await rawReq('POST', `/deployments/${seg}/scans`, {
+        Authorization: 'Bearer tok-s',
+        'Idempotency-Key': `sc-${seg}`,
+        'Content-Type': 'application/json',
+        'Content-Length': String(Buffer.byteLength(scBody)),
+      }, scBody);
+      assert.equal(sc.status, 200, `POST /deployments/${seg}/scans`);
+      assert.equal(sc.json.deployment.deployment_id, id);
+    }
+  } finally {
+    await srv.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('invalid UTF-8 body is rejected with 422 and leaves state and keys unchanged (Finding #4)', async () => {
+  const { dir, dbPath } = tmpDb();
+  const srv = await startServer(dbPath);
+  try {
+    await srv.req('POST', '/_test/reset', { body: BASE_RESET });
+    const badUtf8 = Buffer.concat([
+      Buffer.from('{"role":"feed","token":"tok-'),
+      Buffer.from([0x80, 0xff]),
+      Buffer.from('","day":1}'),
+    ]);
+    const r = await srv.req('POST', '/tokens', {
+      token: 'tok-ops',
+      key: 'utf8-key',
+      rawBody: badUtf8,
+    });
+    assert.equal(r.status, 422);
+    assert.equal(r.json.error.code, 'validation_failed');
+
+    // Original feed token still works and utf8-key was NOT consumed
+    const rel = await srv.req('POST', '/releases', {
+      token: 'tok-feed',
+      key: 'ok-after-bad-utf8',
+      body: { package: 'libz', version: '1.0.0', day: 1 },
+    });
+    assert.equal(rel.status, 201);
+
+    const rot = await srv.req('POST', '/tokens', {
+      token: 'tok-ops',
+      key: 'utf8-key',
+      body: { role: 'feed', token: 'tok-feed-new', day: 1 },
+    });
+    assert.equal(rot.status, 200);
+  } finally {
+    await srv.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

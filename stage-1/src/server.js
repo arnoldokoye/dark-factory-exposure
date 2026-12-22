@@ -9,7 +9,9 @@ import {
   extractBearerToken,
   extractIdempotencyKey,
   hasOwn,
+  parseJsonBufferExact,
   sha256Hex,
+  stringifyJsonExact,
   validateAdvisoryBody,
   validateChangeBody,
   validateExploitedBody,
@@ -29,7 +31,7 @@ function errBody(code, message) {
 }
 
 function sendJson(res, status, obj) {
-  const payload = Buffer.from(JSON.stringify(obj), 'utf8');
+  const payload = Buffer.from(stringifyJsonExact(obj), 'utf8');
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': payload.length,
@@ -81,71 +83,76 @@ function readBody(req, maxBytes) {
   });
 }
 
-function parseJsonBuffer(buf) {
-  if (!buf || buf.length === 0) return { ok: false };
-  try {
-    return { ok: true, value: JSON.parse(buf.toString('utf8')) };
-  } catch {
-    return { ok: false };
-  }
+function parseRawTarget(rawUrl) {
+  if (typeof rawUrl !== 'string' || rawUrl.length === 0) return null;
+  const qIdx = rawUrl.indexOf('?');
+  const rawPath = qIdx === -1 ? rawUrl : rawUrl.slice(0, qIdx);
+  const rawQuery = qIdx === -1 ? '' : rawUrl.slice(qIdx + 1);
+  if (!rawPath.startsWith('/')) return null;
+  return { rawPath, searchParams: new URLSearchParams(rawQuery) };
 }
 
-function matchRoute(method, pathname) {
-  if (pathname === '/health') {
-    return method === 'GET' ? { kind: 'health' } : { kind: 'method_not_allowed' };
+function matchRoute(method, rawPath) {
+  if (rawPath === '/health') {
+    return method === 'GET' ? { kind: 'health', idempPath: rawPath } : { kind: 'method_not_allowed' };
   }
-  if (pathname === '/_test/reset') {
-    return method === 'POST' ? { kind: 'test_reset' } : { kind: 'method_not_allowed' };
+  if (rawPath === '/_test/reset') {
+    return method === 'POST' ? { kind: 'test_reset', idempPath: rawPath } : { kind: 'method_not_allowed' };
   }
-  if (pathname === '/_test/export') {
-    return method === 'GET' ? { kind: 'test_export' } : { kind: 'method_not_allowed' };
+  if (rawPath === '/_test/export') {
+    return method === 'GET' ? { kind: 'test_export', idempPath: rawPath } : { kind: 'method_not_allowed' };
   }
-  if (pathname === '/_test/import') {
-    return method === 'POST' ? { kind: 'test_import' } : { kind: 'method_not_allowed' };
+  if (rawPath === '/_test/import') {
+    return method === 'POST' ? { kind: 'test_import', idempPath: rawPath } : { kind: 'method_not_allowed' };
   }
-  if (pathname === '/tokens') {
-    return method === 'POST' ? { kind: 'post_tokens' } : { kind: 'method_not_allowed' };
+  if (rawPath === '/tokens') {
+    return method === 'POST' ? { kind: 'post_tokens', idempPath: rawPath } : { kind: 'method_not_allowed' };
   }
-  if (pathname === '/releases') {
-    return method === 'POST' ? { kind: 'post_releases' } : { kind: 'method_not_allowed' };
+  if (rawPath === '/releases') {
+    return method === 'POST' ? { kind: 'post_releases', idempPath: rawPath } : { kind: 'method_not_allowed' };
   }
-  if (pathname === '/advisories') {
-    return method === 'POST' ? { kind: 'post_advisories' } : { kind: 'method_not_allowed' };
+  if (rawPath === '/advisories') {
+    return method === 'POST' ? { kind: 'post_advisories', idempPath: rawPath } : { kind: 'method_not_allowed' };
   }
-  if (pathname === '/exposures') {
-    return method === 'GET' ? { kind: 'get_exposures' } : { kind: 'method_not_allowed' };
+  if (rawPath === '/exposures') {
+    return method === 'GET' ? { kind: 'get_exposures', idempPath: rawPath } : { kind: 'method_not_allowed' };
   }
-  if (pathname === '/plans') {
-    return method === 'POST' ? { kind: 'post_plans' } : { kind: 'method_not_allowed' };
+  if (rawPath === '/plans') {
+    return method === 'POST' ? { kind: 'post_plans', idempPath: rawPath } : { kind: 'method_not_allowed' };
   }
-  if (pathname === '/summary') {
-    return method === 'GET' ? { kind: 'get_summary' } : { kind: 'method_not_allowed' };
+  if (rawPath === '/summary') {
+    return method === 'GET' ? { kind: 'get_summary', idempPath: rawPath } : { kind: 'method_not_allowed' };
   }
 
-  const parts = pathname.split('/');
+  const parts = rawPath.split('/');
   if (parts.length === 3 && parts[1] === 'advisories' && parts[2].length > 0) {
+    const id = safeDecode(parts[2]);
     return method === 'GET'
-      ? { kind: 'get_advisory', id: safeDecode(parts[2]) }
+      ? { kind: 'get_advisory', id, idempPath: id !== null ? `/advisories/${id}` : rawPath }
       : { kind: 'method_not_allowed' };
   }
   if (parts.length === 4 && parts[1] === 'advisories' && parts[2].length > 0 && parts[3] === 'exploited') {
+    const id = safeDecode(parts[2]);
     return method === 'POST'
-      ? { kind: 'post_exploited', id: safeDecode(parts[2]) }
+      ? { kind: 'post_exploited', id, idempPath: id !== null ? `/advisories/${id}/exploited` : rawPath }
       : { kind: 'method_not_allowed' };
   }
   if (parts.length === 3 && parts[1] === 'deployments' && parts[2].length > 0) {
+    const id = safeDecode(parts[2]);
     return method === 'GET'
-      ? { kind: 'get_deployment', id: safeDecode(parts[2]) }
+      ? { kind: 'get_deployment', id, idempPath: id !== null ? `/deployments/${id}` : rawPath }
       : { kind: 'method_not_allowed' };
   }
   if (parts.length === 4 && parts[1] === 'deployments' && parts[2].length > 0 && parts[3] === 'scans') {
+    const id = safeDecode(parts[2]);
     return method === 'POST'
-      ? { kind: 'post_scans', id: safeDecode(parts[2]) }
+      ? { kind: 'post_scans', id, idempPath: id !== null ? `/deployments/${id}/scans` : rawPath }
       : { kind: 'method_not_allowed' };
   }
   if (parts.length === 4 && parts[1] === 'deployments' && parts[2].length > 0 && parts[3] === 'changes') {
+    const id = safeDecode(parts[2]);
     return method === 'POST'
-      ? { kind: 'post_changes', id: safeDecode(parts[2]) }
+      ? { kind: 'post_changes', id, idempPath: id !== null ? `/deployments/${id}/changes` : rawPath }
       : { kind: 'method_not_allowed' };
   }
 
@@ -170,19 +177,20 @@ export function createApp({ dbPath, planFn = makePlan } = {}) {
   const store = new Store(dbPath || path.join(process.env.DATA_DIR || '/data', 'exposure.db'));
   store.load();
 
-  function handleKeyedSync(req, res, pathname, route, caller, rawBodyBuf) {
+  function handleKeyedSync(req, res, route, caller, rawBodyBuf) {
     const state = store.state;
+    const idempPath = route.idempPath;
 
-    // Step 4: Idempotency-Key + JSON body validation
+    // Step 4: Idempotency-Key + strict UTF-8 JSON body validation
     const keyRes = extractIdempotencyKey(req.rawHeaders);
     if (!keyRes.ok) {
       return sendJson(res, 422, errBody('validation_failed', keyRes.message));
     }
     const key = keyRes.value;
 
-    const parsed = parseJsonBuffer(rawBodyBuf);
+    const parsed = parseJsonBufferExact(rawBodyBuf);
     if (!parsed.ok) {
-      return sendJson(res, 422, errBody('validation_failed', 'malformed JSON body'));
+      return sendJson(res, 422, errBody('validation_failed', parsed.message));
     }
 
     let valRes;
@@ -207,7 +215,7 @@ export function createApp({ dbPath, planFn = makePlan } = {}) {
     // Step 5: Idempotency key lookup
     const existing = state.lookupIdempotency(caller.callerId, key);
     if (existing !== null) {
-      if (existing.path === pathname && existing.bodyHash === bodyHash) {
+      if (existing.path === idempPath && existing.bodyHash === bodyHash) {
         return sendJson(res, existing.status, existing.response);
       }
       return sendJson(res, 409, errBody('idempotency_key_reuse', 'idempotency key reused with different request'));
@@ -347,15 +355,7 @@ export function createApp({ dbPath, planFn = makePlan } = {}) {
             status = 409;
             response = errBody('already_planned', 'plan already exists for day');
           } else {
-            const upgrades = planFn({
-              day: body.day,
-              slots: body.slots,
-              deployments: state.deployments,
-              releases: state.releases,
-              advisories: state.advisories,
-              exposures: state.exposures,
-              plans: state.plans,
-            });
+            const upgrades = planFn(state.buildPlannerInput(body.day, body.slots));
             status = 201;
             response = {
               plan: { day: body.day, slots: body.slots, upgrades },
@@ -372,7 +372,7 @@ export function createApp({ dbPath, planFn = makePlan } = {}) {
       store.appendAndApply({
         caller: caller.callerId,
         key,
-        path: pathname,
+        path: idempPath,
         bodyHash,
         status,
         response,
@@ -386,19 +386,17 @@ export function createApp({ dbPath, planFn = makePlan } = {}) {
   }
 
   async function handleRequest(req, res) {
-    let url;
-    try {
-      url = new URL(req.url || '/', 'http://localhost');
-    } catch {
+    const target = parseRawTarget(req.url || '/');
+    if (!target) {
       return sendJson(res, 400, errBody('validation_failed', 'malformed request URL'));
     }
 
-    const pathname = url.pathname;
+    const { rawPath, searchParams } = target;
     const method = req.method || 'GET';
-    const route = matchRoute(method, pathname);
+    const route = matchRoute(method, rawPath);
 
     // Read raw body for POST requests before synchronous checks so HTTP/1.1 keep-alive stays clean
-    // (Body is NOT parsed or validated until Step 4!)
+    // (Body is NOT decoded or validated until Step 4!)
     let rawBodyBuf = null;
     if (method === 'POST') {
       const maxBytes = (route.kind === 'test_reset' || route.kind === 'test_import')
@@ -425,9 +423,9 @@ export function createApp({ dbPath, planFn = makePlan } = {}) {
     }
 
     if (route.kind === 'test_reset') {
-      const parsed = parseJsonBuffer(rawBodyBuf);
+      const parsed = parseJsonBufferExact(rawBodyBuf);
       if (!parsed.ok) {
-        return sendJson(res, 422, errBody('validation_failed', 'malformed JSON body'));
+        return sendJson(res, 422, errBody('validation_failed', parsed.message));
       }
       const val = validateResetBody(parsed.value);
       if (!val.ok) {
@@ -446,9 +444,9 @@ export function createApp({ dbPath, planFn = makePlan } = {}) {
     }
 
     if (route.kind === 'test_import') {
-      const parsed = parseJsonBuffer(rawBodyBuf);
+      const parsed = parseJsonBufferExact(rawBodyBuf);
       if (!parsed.ok) {
-        return sendJson(res, 422, errBody('validation_failed', 'malformed JSON body'));
+        return sendJson(res, 422, errBody('validation_failed', parsed.message));
       }
       let result;
       try {
@@ -505,7 +503,7 @@ export function createApp({ dbPath, planFn = makePlan } = {}) {
     }
 
     if (route.kind === 'get_exposures') {
-      const q = validateExposuresQuery(url.searchParams);
+      const q = validateExposuresQuery(searchParams);
       if (!q.ok) {
         return sendJson(res, 422, errBody('validation_failed', q.message));
       }
@@ -519,7 +517,7 @@ export function createApp({ dbPath, planFn = makePlan } = {}) {
     }
 
     // Keyed POST endpoints
-    return handleKeyedSync(req, res, pathname, route, caller, rawBodyBuf);
+    return handleKeyedSync(req, res, route, caller, rawBodyBuf);
   }
 
   const server = http.createServer((req, res) => {

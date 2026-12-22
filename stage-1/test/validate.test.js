@@ -8,6 +8,8 @@ import {
   canonicalJson,
   extractBearerToken,
   extractIdempotencyKey,
+  parseJsonBufferExact,
+  stringifyJsonExact,
   validateAdvisoryBody,
   validateChangeBody,
   validateExposuresQuery,
@@ -20,14 +22,14 @@ import { slaDays } from '../src/state.js';
 import { createApp } from '../src/server.js';
 
 test('SLA fix_by offsets match §9 boundaries', () => {
-  assert.equal(slaDays(100), 7);
-  assert.equal(slaDays(90), 7);
-  assert.equal(slaDays(89), 30);
-  assert.equal(slaDays(70), 30);
-  assert.equal(slaDays(69), 90);
-  assert.equal(slaDays(40), 90);
-  assert.equal(slaDays(39), 180);
-  assert.equal(slaDays(0), 180);
+  assert.equal(slaDays(100), 7n);
+  assert.equal(slaDays(90), 7n);
+  assert.equal(slaDays(89), 30n);
+  assert.equal(slaDays(70), 30n);
+  assert.equal(slaDays(69), 90n);
+  assert.equal(slaDays(40), 90n);
+  assert.equal(slaDays(39), 180n);
+  assert.equal(slaDays(0), 180n);
 });
 
 test('header extraction rejects duplicates, empty, and oversized keys', () => {
@@ -43,10 +45,24 @@ test('header extraction rejects duplicates, empty, and oversized keys', () => {
   assert.equal(extractIdempotencyKey(['Idempotency-Key', 'a'.repeat(201)]).ok, false);
 });
 
-test('safe integer, name, version, range, and strict key validation', () => {
-  assert.equal(validateReleaseBody({ package: 'libz', version: '1.0.0', day: 1e20 }).ok, false);
+test('exact BigInt day, strict UTF-8, name, version, range, and strict key validation', () => {
+  // Exact unbounded BigInt days accepted; JS float / non-plain numbers rejected
+  assert.equal(validateReleaseBody({ package: 'libz', version: '1.0.0', day: 9007199254740993n }).ok, true);
+  assert.equal(validateReleaseBody({ package: 'libz', version: '1.0.0', day: 10n ** 40n }).ok, true);
+  assert.equal(validateReleaseBody({ package: 'libz', version: '1.0.0', day: -1n }).ok, false);
   assert.equal(validateReleaseBody({ package: 'libz', version: '1.0.0', day: 1.5 }).ok, false);
   assert.equal(validateReleaseBody({ package: 'libz', version: '1.0.0', day: true }).ok, false);
+  // Strict UTF-8 and lossless JSON roundtrip
+  const badUtf8 = Buffer.concat([Buffer.from('{"day":0,"token":"'), Buffer.from([0xff, 0xfe]), Buffer.from('"}')]);
+  assert.equal(parseJsonBufferExact(badUtf8).ok, false);
+  const bigParsed = parseJsonBufferExact(Buffer.from('{"day":9007199254741019}'));
+  assert.equal(bigParsed.ok, true);
+  assert.equal(bigParsed.value.day, 9007199254741019n);
+  assert.equal(stringifyJsonExact(bigParsed.value), '{"day":9007199254741019}');
+  // Float 1.0 in JSON rejected for integer field
+  const floatParsed = parseJsonBufferExact(Buffer.from('{"package":"libz","version":"1.0.0","day":1.0}'));
+  assert.equal(floatParsed.ok, true);
+  assert.equal(validateReleaseBody(floatParsed.value).ok, false);
   assert.equal(validateReleaseBody({ package: 'Libz', version: '1.0.0', day: 0 }).ok, false);
   assert.equal(validateReleaseBody({ package: '-libz', version: '1.0.0', day: 0 }).ok, false);
   assert.equal(validateReleaseBody({ package: 'a'.repeat(64), version: '0.0.0', day: 0 }).ok, true);

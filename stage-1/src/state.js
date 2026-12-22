@@ -2,9 +2,9 @@ import { inside } from './versions.js';
 import {
   compareStrings,
   hasOwn,
-  isPlainObject,
-  isSafeInt,
   isNonEmptyString,
+  isPlainObject,
+  toBoundedInt,
   validateAdvisoryBody,
   validateChangeBody,
   validateExploitedBody,
@@ -14,22 +14,40 @@ import {
   validateTokenBody,
 } from './validate.js';
 
+const SAFE_PLAN_DAY_MAX = 9_000_000_000_000_000n;
+const BIG_BASE = 7_000_000; // exact multiple of 7
+const BIG_PAST = 700_000;   // exact multiple of 7
+const BIG_FUTURE = 5_600_000; // exact multiple of 7
+const BIG_WINDOW = 5_000_000n;
+
 export function slaDays(severity) {
-  if (severity >= 90) return 7;
-  if (severity >= 70) return 30;
-  if (severity >= 40) return 90;
-  return 180;
+  if (severity >= 90) return 7n;
+  if (severity >= 70) return 30n;
+  if (severity >= 40) return 90n;
+  return 180n;
 }
 
 export function exposureWeight(criticality, severity, exploitedDay, fixBy, day) {
-  const multExp = (exploitedDay !== null && exploitedDay <= day) ? 10 : 1;
-  const multOver = day > fixBy ? 5 : 1;
-  return criticality * severity * multExp * multOver;
+  const multExp = (exploitedDay !== null && exploitedDay <= day) ? 10n : 1n;
+  const multOver = day > fixBy ? 5n : 1n;
+  return BigInt(criticality) * BigInt(severity) * multExp * multOver;
+}
+
+function mapBigDay(x, refDay, baseDay) {
+  const diff = x - refDay;
+  if (diff >= -BIG_WINDOW && diff <= BIG_WINDOW) {
+    return baseDay + Number(diff);
+  }
+  const wd = Number(((x % 7n) + 7n) % 7n);
+  if (diff < -BIG_WINDOW) {
+    return BIG_PAST + wd;
+  }
+  return baseDay + BIG_FUTURE + wd;
 }
 
 export class State {
   constructor() {
-    this.highestDay = 0;
+    this.highestDay = 0n;
     this.teams = new Map();
     this.deployments = new Map();
     this.sortedDeploymentIds = [];
@@ -190,7 +208,7 @@ export class State {
     let openExposures = 0;
     let overdue = 0;
     let exploitedOpen = 0;
-    let risk = 0;
+    let risk = 0n;
     const day = this.highestDay;
 
     for (const [depId, expMap] of this.exposures.entries()) {
@@ -213,6 +231,74 @@ export class State {
       overdue,
       exploited_open: exploitedOpen,
       risk,
+    };
+  }
+
+  /**
+   * Project exact BigInt days into safe Number space for the pure planner,
+   * preserving exact day mod 7, exact relative day offsets, and latest plans per weekday.
+   */
+  buildPlannerInput(day, slots) {
+    const direct = day <= SAFE_PLAN_DAY_MAX;
+    const planDay = direct ? Number(day) : BIG_BASE + Number(day % 7n);
+    const toDay = direct ? (x) => Number(x) : (x) => mapBigDay(x, day, planDay);
+
+    const advisories = new Map();
+    for (const [id, adv] of this.advisories) {
+      advisories.set(id, {
+        advisory_id: adv.advisory_id,
+        package: adv.package,
+        ranges: adv.ranges,
+        severity: adv.severity,
+        likelihood: adv.likelihood,
+        published_day: toDay(adv.published_day),
+        exploited_day: adv.exploited_day === null ? null : toDay(adv.exploited_day),
+      });
+    }
+
+    const exposures = new Map();
+    for (const [depId, expMap] of this.exposures) {
+      const mapped = new Map();
+      for (const [advId, exp] of expMap) {
+        mapped.set(advId, {
+          opened_day: toDay(exp.opened_day),
+          fix_by: toDay(exp.fix_by),
+        });
+      }
+      exposures.set(depId, mapped);
+    }
+
+    const plans = new Map();
+    if (direct) {
+      for (const [d, p] of this.plans) {
+        const nd = Number(d);
+        plans.set(nd, { day: nd, slots: p.slots });
+      }
+    } else {
+      const latestByWd = new Map();
+      for (const p of this.plans.values()) {
+        if (p.day < day) {
+          const wd = Number(p.day % 7n);
+          const prev = latestByWd.get(wd);
+          if (!prev || p.day > prev.day) {
+            latestByWd.set(wd, p);
+          }
+        }
+      }
+      for (const [wd, p] of latestByWd) {
+        const mappedDay = BIG_BASE - 7 + wd;
+        plans.set(mappedDay, { day: mappedDay, slots: p.slots });
+      }
+    }
+
+    return {
+      day: planDay,
+      slots,
+      deployments: this.deployments,
+      releases: this.releases,
+      advisories,
+      exposures,
+      plans,
     };
   }
 
@@ -435,7 +521,8 @@ export class State {
     if (!isNonEmptyString(entry.key) || entry.key.length > 200) throw new Error('invalid log key');
     if (!isNonEmptyString(entry.path)) throw new Error('invalid log path');
     if (!isNonEmptyString(entry.bodyHash)) throw new Error('invalid log bodyHash');
-    if (!isSafeInt(entry.status) || entry.status < 200 || entry.status > 599) {
+    const status = toBoundedInt(entry.status, 200, 599);
+    if (status === null) {
       throw new Error('invalid log status');
     }
     if (!isPlainObject(entry.response)) throw new Error('invalid log response');
@@ -451,7 +538,7 @@ export class State {
       entry.key,
       entry.path,
       entry.bodyHash,
-      entry.status,
+      status,
       entry.response
     );
   }

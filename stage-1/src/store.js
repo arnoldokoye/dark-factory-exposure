@@ -6,6 +6,9 @@ import { State } from './state.js';
 import {
   hasExactKeys,
   isPlainObject,
+  parseJsonTextExact,
+  stringifyJsonExact,
+  toBoundedInt,
   validateResetBody,
 } from './validate.js';
 
@@ -14,6 +17,10 @@ export const EXPORT_VERSION = 1;
 const HEX64_RE = /^[0-9a-f]{64}$/;
 
 function updateCanonicalHash(hash, value) {
+  if (typeof value === 'bigint') {
+    hash.update(value.toString());
+    return;
+  }
   if (value === null || typeof value !== 'object') {
     hash.update(JSON.stringify(value));
     return;
@@ -43,6 +50,12 @@ export function hashCanonical(value) {
   const hash = crypto.createHash('sha256');
   updateCanonicalHash(hash, value);
   return hash.digest('hex');
+}
+
+function mustParseExact(text) {
+  const parsed = parseJsonTextExact(text);
+  if (!parsed.ok) throw new Error('corrupt JSON in store');
+  return parsed.value;
 }
 
 export class Store {
@@ -78,12 +91,20 @@ export class Store {
 
   load() {
     const resetRow = this.stmtGetMeta.get('reset');
-    const reset = resetRow ? JSON.parse(resetRow.value) : null;
+    let reset = null;
+    if (resetRow) {
+      const parsedReset = mustParseExact(resetRow.value);
+      if (parsedReset !== null) {
+        const vr = validateResetBody(parsedReset);
+        if (!vr.ok) throw new Error(`corrupt reset in store: ${vr.message}`);
+        reset = vr.value;
+      }
+    }
     const state = State.fromReset(reset);
     const rows = this.stmtAllLog.all();
     let lastSeq = 0;
     for (const row of rows) {
-      const entry = JSON.parse(row.json);
+      const entry = mustParseExact(row.json);
       state.applyLogEntry(entry);
       lastSeq = row.seq;
     }
@@ -94,7 +115,7 @@ export class Store {
   }
 
   appendAndApply(entry) {
-    const json = JSON.stringify(entry);
+    const json = stringifyJsonExact(entry);
     const seq = this.nextSeq;
     this.stmtInsertLog.run(seq, json);
     this.nextSeq = seq + 1;
@@ -103,7 +124,7 @@ export class Store {
 
   reset(validatedResetBody) {
     const newState = State.fromReset(validatedResetBody);
-    const resetJson = JSON.stringify(validatedResetBody);
+    const resetJson = stringifyJsonExact(validatedResetBody);
     this.db.exec('BEGIN IMMEDIATE');
     try {
       this.stmtClearLog.run();
@@ -120,7 +141,7 @@ export class Store {
 
   exportDocument() {
     const rows = this.stmtAllLog.all();
-    const log = rows.map((r) => JSON.parse(r.json));
+    const log = rows.map((r) => mustParseExact(r.json));
     const payload = {
       format: EXPORT_FORMAT,
       version: EXPORT_VERSION,
@@ -135,7 +156,8 @@ export class Store {
     if (!isPlainObject(doc) || !hasExactKeys(doc, ['format', 'version', 'reset', 'log', 'digest'])) {
       return { ok: false, message: 'invalid export envelope' };
     }
-    if (doc.format !== EXPORT_FORMAT || doc.version !== EXPORT_VERSION) {
+    const version = toBoundedInt(doc.version, EXPORT_VERSION, EXPORT_VERSION);
+    if (doc.format !== EXPORT_FORMAT || version !== EXPORT_VERSION) {
       return { ok: false, message: 'unsupported export format or version' };
     }
     if (typeof doc.digest !== 'string' || !HEX64_RE.test(doc.digest)) {
@@ -176,8 +198,8 @@ export class Store {
       return { ok: false, message: `export replay failed: ${err.message}` };
     }
 
-    const resetJson = JSON.stringify(normReset);
-    const serialized = doc.log.map((e) => JSON.stringify(e));
+    const resetJson = stringifyJsonExact(normReset);
+    const serialized = doc.log.map((e) => stringifyJsonExact(e));
     this.db.exec('BEGIN IMMEDIATE');
     try {
       this.stmtClearLog.run();
