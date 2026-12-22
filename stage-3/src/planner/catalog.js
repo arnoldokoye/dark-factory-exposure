@@ -88,7 +88,7 @@ export function buildCatalog({ releases, yanked, requires, advisories }) {
     const entry = packages.get(packageKey(advisory.ecosystem, advisory.package));
     spans.set(id, entry ? spansOf(entry, advisory.ranges) : []);
   }
-  return { packages, spans, pairs: new Map(), sites: new Map(), steps: 0, effort: 0 };   // the last three are for site.js
+  return { packages, spans, pairs: new Map(), sites: new Map(), looked: 0, effort: 0, most: Infinity, inconclusive: false, missed: null };   // the last six are for site.js and check.js
 }
 
 /** The position of `version`, however it is written, or undefined when it is not released. */

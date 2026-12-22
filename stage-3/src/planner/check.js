@@ -1,14 +1,25 @@
 // Rules 3 and 4 of spec section 1 with the slots, yanks and freezes of stage 2 and the requirements
 // of stage 3, checked on a finished plan.
 import { packageKey } from '../versions.js';
-import { Paid, buildCatalog, covers, isOffered, oldestCloser, positionOf } from './catalog.js';
+import { Paid, buildCatalog, covers, isOffered, oldestCloser, positionOf, upgradeTo } from './catalog.js';
 import { isOpen, pairKey } from './common.js';
-import { Site } from './site.js';
+import { INCONCLUSIVE, Site, WORK, allowWork, ranOut } from './site.js';
 
-/** Why `upgrades` is not a lawful plan for `input`, or null when it is. */
+const FREE_SLOT = 'a free slot';
+
+/** The verdict on a plan with free slots when the search could neither find nor rule out a set that
+ *  closes an exposure. Such a plan may break rule 4. */
+export const UNPROVEN = `${FREE_SLOT}, and whether it could close an exposure is not settled`;
+
+/** Whether `problem` is one that using up the slots solves. */
+export const isUnderfilled = (problem) => problem !== null && problem.startsWith(FREE_SLOT);
+
+/** Why `upgrades` is not a lawful plan for `input`, or null when it is. When a set of upgrades would
+ *  still close an exposure, `catalog.missed` holds it. */
 export function planProblem(input, upgrades, catalog = buildCatalog(input)) {
   const { day, slots, deployments, advisories, exposures } = input;
-  catalog.steps = 0;
+  allowWork(catalog, WORK.check);
+  catalog.missed = null;
   const sites = new Map();
   const siteOf = (id) => {
     if (!sites.has(id)) {
@@ -55,10 +66,12 @@ export function planProblem(input, upgrades, catalog = buildCatalog(input)) {
     }
     for (const [pack, lists] of closing) {
       const closes = (at) => lists.some((spans) => !covers(spans, at));
-      if (site.smallestSet(pack, closes, slots - paid.count, paid, true)) {
-        return `a free slot while an exposure of ${pairKey(id, pack.entry.key)} could be closed`;
+      const set = site.smallestSet(pack, closes, slots - paid.count, paid, true);
+      if (set && set !== INCONCLUSIVE) {
+        catalog.missed = set.map(([{ entry }, to]) => upgradeTo(entry, id, to));
+        return `${FREE_SLOT} while an exposure of ${pairKey(id, pack.entry.key)} could be closed`;
       }
     }
   }
-  return null;
+  return ranOut(catalog) ? UNPROVEN : null;
 }

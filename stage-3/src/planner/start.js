@@ -4,7 +4,7 @@
 import { packageKey } from '../versions.js';
 import { Paid, buildCatalog, covers, oldestCloser, upgradeTo } from './catalog.js';
 import { byText, isOpen, weightOn } from './common.js';
-import { Site } from './site.js';
+import { INCONCLUSIVE, Site, WORK, allowWork } from './site.js';
 
 /** The exposures some release might close: by weight, then deployment, then advisory. */
 function rankedExposures(input, catalog) {
@@ -54,7 +54,7 @@ function closerFor({ site, pack, spans, alone }, paid, slots) {
 
 export function planStart(input, catalog = buildCatalog(input)) {
   const { slots } = input;
-  catalog.steps = 0;
+  allowWork(catalog, WORK.fill);
   const ranked = rankedExposures(input, catalog);
   const paid = new Paid();
   const upgrades = [];
@@ -83,7 +83,8 @@ export function planStart(input, catalog = buildCatalog(input)) {
   const setFor = ({ site, pack, spans }) => {
     if (pack.moved || pack.alone) return null;     // alone, the walk has tried all it can do
     if (oldestCloser(site.candidates(pack), pack.from, spans) < 0) return null;
-    return site.smallestSet(pack, (at) => !covers(spans, at), slots - paid.count, paid);
+    const set = site.smallestSet(pack, (at) => !covers(spans, at), slots - paid.count, paid);
+    return set === INCONCLUSIVE ? null : set;    // index.js sees to rule 4 then
   };
 
   walk(ranked);

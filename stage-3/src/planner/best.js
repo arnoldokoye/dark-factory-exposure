@@ -26,7 +26,7 @@
 import { compareVersions, packageKey } from '../versions.js';
 import { Paid, buildCatalog, covers, oldestCloser, positionOf, upgradeTo } from './catalog.js';
 import { EXPLOITED_FACTOR, OVERDUE_FACTOR, byText, isOpen } from './common.js';
-import { Site } from './site.js';
+import { INCONCLUSIVE, Site, WORK, allowWork } from './site.js';
 
 const WEEK = 7;                  // lookahead: every deployment has a window within a week
 const EXPLOIT_DELAY = 10;        // days; scale of the delay from publication to first exploit
@@ -357,7 +357,7 @@ function fill(sites, draft) {
       if (!open.some((spans) => oldestCloser(site.candidates(pack), pack.from, spans) >= 0)) continue;
       const closes = (at) => open.some((spans) => !covers(spans, at));
       const moves = site.smallestSet(pack, closes, draft.left, draft.paid, true);
-      if (moves) draft.take({ site, moves });
+      if (moves && moves !== INCONCLUSIVE) draft.take({ site, moves });
     }
   }
 }
@@ -393,8 +393,8 @@ function preventive(sites, draft) {
 export function planBest(input, catalog = buildCatalog(input)) {
   const { day, slots, deployments, advisories, exposures, plans } = input;
   if (slots === 0) return [];
-  catalog.steps = 0;
-  catalog.effort = 0;
+  allowWork(catalog, WORK.choose);
+  catalog.looked = 0;
   const published = new Map();
   for (const advisory of advisories.values()) {
     const key = packageKey(advisory.ecosystem, advisory.package);
@@ -474,6 +474,7 @@ export function planBest(input, catalog = buildCatalog(input)) {
 
   const draft = new Draft(slots);
   takeBest(sites, draft, { price: prices[0], popular, work: { most: MOST_SEARCH, effort: MOST_EFFORT } });
+  allowWork(catalog, WORK.fill);   // what the choice used up is not taken from rule 4
   fill(sites, draft);
   preventive(sites, draft);
   return draft.upgrades;

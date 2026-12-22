@@ -9,7 +9,24 @@
 // holds for each position of the one the positions of the other it goes with; all deployments share it.
 import { positionOf } from './catalog.js';
 
-const MOST_STEPS = 60_000;       // of set search in one plan; the worst case is exponential
+// Whether a set exists is a constraint problem whose worst cases are exponential, so each search and
+// all searches of one phase may only do so much work, counted in words of the tables below.
+const MOST_IN_ONE = 2_000_000;
+const FREE_WHEN_FOUND = 100_000;   // of a search that finds a set: there are only so many to find
+
+/** What the phases of a plan may do. The check knows again what `fill` proved impossible on a
+ *  deployment left as it was, so `fill` has the most. */
+export const WORK = { choose: 4_000_000, fill: 4_000_000, check: 2_000_000, spare: 1_000_000 };
+
+/** What `smallestSet` answers when it stopped before it found a set or proved there is none. */
+export const INCONCLUSIVE = Symbol('inconclusive');
+
+/** Starts a phase of planning whose searches may do `most` work together. */
+export function allowWork(catalog, most) {
+  catalog.effort = 0;
+  catalog.most = most;
+  catalog.inconclusive = false;
+}
 
 const has = (bits, at) => (bits[at >> 5] >>> (at & 31)) & 1;
 
@@ -25,14 +42,16 @@ function covers(allowed, open, at) {
 /** The positions of a related package `other` that go with one of the positions `cur` of `pack`, or
  *  with `pack` staying where it is unless it is forced to move; null when that is all of `open`
  *  and the place where `other` stands. The result is good until the next call. */
-function allowedBy({ at, forced }, cur, { bits, width }, other, open) {
+function allowedBy(catalog, { at, forced }, cur, { bits, width }, other, open) {
   const allowed = scratch.length === width ? scratch : (scratch = new Int32Array(width));
   for (let j = 0; j < width; j += 1) allowed[j] = forced ? 0 : bits[at * width + j];
+  catalog.effort += width + 4;
   if (!forced && covers(allowed, open, other.at)) return null;
   for (let i = 0; i < cur.length; i += 1) {
     for (let word = cur[i]; word !== 0; word &= word - 1) {
       const row = (i * 32 + 31 - Math.clz32(word & -word)) * width;
       let added = 0;
+      catalog.effort += width;
       for (let j = 0; j < width; j += 1) {
         added |= bits[row + j] & ~allowed[j];
         allowed[j] |= bits[row + j];
@@ -178,8 +197,16 @@ export class Site {
     return pack.next;
   }
 
-  /** Brings the candidates of every package up to date. */
+  /** Brings the candidates of every package up to date. That takes a search's kind of steps but a
+   *  bounded number of them, so it is not taken from what searches may do. */
   prepare() {
+    if (this.narrowed && !this.pending.length) return;
+    const before = this.catalog.effort;
+    this.bringUpToDate();
+    this.catalog.effort = before;
+  }
+
+  bringUpToDate() {
     if (this.pending.length) this.narrow(this.pending.splice(0));
     if (this.narrowed) return;
     this.narrowed = true;
@@ -199,7 +226,7 @@ export class Site {
       waiting.delete(pack);
       for (const { pack: other, rows } of pack.near) {
         if (other.moved) continue;
-        const allowed = allowedBy(pack, pack.bits, rows, other, other.bits);
+        const allowed = allowedBy(this.catalog, pack, pack.bits, rows, other, other.bits);
         if (!allowed) continue;
         let dropped = 0;
         for (let i = 0; i < allowed.length; i += 1) {
@@ -223,10 +250,12 @@ export class Site {
       pack.kinds = new Map();
     }
     const kept = new Map();
+    this.catalog.effort += 8 * list.length;
     for (const at of list) {
       let kind = pack.kinds.get(at);
       if (kind === undefined) {
         kind = '';
+        this.catalog.effort += 16 * pack.near.length * (1 + (pack.bits.length >> 1));
         for (const { pack: other, rows } of pack.near) {
           for (let i = 0; i < other.bits.length; i += 1) {
             const own = other.at >> 5 === i ? 1 << (other.at & 31) : 0;
@@ -254,9 +283,9 @@ export class Site {
     const waiting = new Set([pack]);
     for (const next of waiting) {  // a pack added again after its turn gets another
       waiting.delete(next);
-      this.catalog.effort += next.near.length;
+      this.catalog.looked += next.near.length;
       for (const { pack: other, rows } of next.near) {
-        const allowed = allowedBy(next, next.cur, rows, other, other.cur);
+        const allowed = allowedBy(this.catalog, next, next.cur, rows, other, other.cur);
         if (!allowed) continue;
         const stays = !next.forced || has(allowed, other.at);
         if (other.moved) {
@@ -331,7 +360,8 @@ export class Site {
   picked() { return this.trails.map(({ pack }) => [pack, pack.pick]); }
 
   /** The smallest set of upgrades that moves `pack` to a position `wanted` accepts and that may
-   *  join the plan together, taking at most `budget` new slots: [[pack, position], ...] or null.
+   *  join the plan together, taking at most `budget` new slots: [[pack, position], ...], null
+   *  when there is none, or INCONCLUSIVE.
    *  Among sets of that size, the one with the fewest new slots, then with the oldest versions.
    *  With `any`, the first set found of whatever size, which is much faster. */
   smallestSet(pack, wanted, budget, paid, any = false) {
@@ -343,14 +373,22 @@ export class Site {
     this.prepare();
     const failed = this.failures(pack, budget);
     if (failed.size === (pack.count ??= listOf(pack.bits).length)) return null;
+    if (catalog.effort > catalog.most) {
+      catalog.inconclusive = true;
+      return INCONCLUSIVE;
+    }
     const open = listOf(this.begin(pack)).filter((at) => wanted(at) && !failed.has(at));
+    const stop = Math.min(catalog.effort + MOST_IN_ONE, catalog.most);
+    const before = catalog.effort;
+    let stopped = false;
     let best = null;
     let most = budget;             // new slots a set may still take
     let size = any ? Infinity : 1;
     let larger = Infinity;         // the least size of the sets passed over as too large
     const inOrder = (each, list) => this.distinct(each, list, costOf(each)).sort((a, b) => (any ? b - a : a - b));
     const search = (cost) => {
-      if ((any && best) || (catalog.steps += 1) > MOST_STEPS) return;
+      if ((any && best) || stopped) return;
+      if (catalog.effort > stop) { stopped = true; return; }
       const { forced } = this;
       const spare = size - this.trails.length - forced.size;
       if (spare < 0) {
@@ -369,7 +407,9 @@ export class Site {
       let fewest = null;
       let choices = null;
       for (const other of forced) {
+        catalog.effort += 8 * other.cur.length + (spare > 0 ? 0 : 4 * other.near.length);
         const open = listOf(spare > 0 ? other.cur : this.withoutForcing(other));
+        catalog.effort += 4 * open.length;
         if (spare === 0 && open.length < listOf(other.cur).length) larger = Math.min(larger, size + 1);
         if (!open.length) return;
         if (!choices || open.length < choices.length) { fewest = other; choices = open; }
@@ -391,15 +431,21 @@ export class Site {
       for (const at of inOrder(pack, roots)) {
         const cost = paid.cost(pack.entry, at);
         if (cost > most) continue;
+        if (stopped || catalog.effort > stop) { stopped = true; break; }
         const works = this.pick(pack, at);
         if (works) search(cost);
         this.undo();
         if (!works) impossible.push(at);
       }
       size = larger;
-    } while (!best && size <= this.packs.size);
-    if (!best && catalog.steps <= MOST_STEPS) for (const at of open) failed.add(at);
+    } while (!best && !stopped && size <= this.packs.size);
+    if (!best && !stopped) for (const at of open) failed.add(at);
     if (impossible.length) this.discard(pack, impossible);
+    if (!best && stopped) {
+      catalog.inconclusive = true;
+      return INCONCLUSIVE;
+    }
+    if (best) catalog.effort = Math.max(before, catalog.effort - FREE_WHEN_FOUND);
     return best;
   }
 
@@ -436,7 +482,7 @@ export class Site {
     return { cost, count };
   }
 
-    aloneTo(pack, wanted, budget, paid) {
+  aloneTo(pack, wanted, budget, paid) {
     const { entry, from } = pack;
     let to = -1;
     for (let at = entry.nextOffered[from + 1]; at < entry.versions.length; at = entry.nextOffered[at + 1]) {
@@ -467,14 +513,15 @@ export class Site {
       this.failures(pack, budget).add(to);
       return null;
     }
-    if (this.catalog.effort > work.effort) return null;
     const { catalog } = this;
+    const spent = () => catalog.looked > work.effort || catalog.effort > catalog.most;
+    if (spent()) return null;
     this.begin(pack);
     let best = null;
     let record = -Infinity;
     let steps = 0;
     const search = (total, cost) => {
-      if ((steps += 1) > work.most || catalog.effort > work.effort) return;
+      if ((steps += 1) > work.most || spent()) return;
       const { forced } = this;
       let sure = cost;
       for (const other of forced) if (!paid.targets.has(other.entry)) sure += 1;
@@ -505,10 +552,10 @@ export class Site {
     if (works) search(gain(pack, to), paid.cost(pack.entry, to));
     this.undo();
     if (!works) this.discard(pack, [to]);
-    else if (!best && steps <= work.most && catalog.effort <= work.effort) this.failures(pack, budget).add(to);
+    else if (!best && steps <= work.most && !spent()) this.failures(pack, budget).add(to);
     return best;
   }
 }
 
-/** Whether a search stopped at the limit, so that "no set" may not be the whole truth. */
-export const ranOut = (catalog) => catalog.steps > MOST_STEPS;
+/** Whether some search of this phase was inconclusive. */
+export const ranOut = (catalog) => catalog.inconclusive;

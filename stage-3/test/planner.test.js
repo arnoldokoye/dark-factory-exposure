@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { planProblem } from '../src/planner/check.js';
+import { UNPROVEN, planProblem } from '../src/planner/check.js';
 import { daysToFix } from '../src/planner/common.js';
 import { makePlan } from '../src/planner/index.js';
 import { Paid, buildCatalog, oldestCloser, positionOf } from '../src/planner/catalog.js';
-import { Site } from '../src/planner/site.js';
+import { INCONCLUSIVE, Site, WORK, allowWork } from '../src/planner/site.js';
 import {
   compareVersions, inside, packageKey, splitPackageKey, versionKey,
 } from '../src/versions.js';
@@ -501,3 +501,38 @@ test('the set search agrees with trying every set on 3,000 random deployments', 
   }
   assert.ok(sets > 100, `${sets} sets of two or more`);
 });
+
+/** Runs `body` with the searches of the named phases allowed no work at all. */
+function withoutWork(phases, body) {
+  const usual = { ...WORK };
+  for (const phase of phases) WORK[phase] = -1;
+  try { return body(); } finally { Object.assign(WORK, usual); }
+}
+
+test('a search that gives up says so, and the checker does not call the plan lawful', () => {
+  const input = example(9);
+  const catalog = buildCatalog(input);
+  const site = new Site(catalog, input.deployments.get('d'));
+  const [pack] = [...site.packs.values()].filter(({ alone }) => !alone);
+  allowWork(catalog, -1);
+  assert.equal(site.smallestSet(pack, () => true, 9, new Paid(), true), INCONCLUSIVE);
+  assert.equal(withoutWork(['check'], () => planProblem(input, [])), UNPROVEN);
+  assert.match(planProblem(input, []), /could be closed/);
+  assert.equal(withoutWork(['check'], () => planProblem(input, makePlan(input, 'start'))), null, 'nothing left to search for');
+});
+
+for (const policy of ['start', 'best']) {
+  test(`${policy}: when a search gives up, the check's set is taken, or else every slot is used`, () => {
+    const lost = withoutWork(['choose', 'fill'], () => makePlan(example(9), policy));
+    assert.deepEqual(short(lost).sort(), TOGETHER);
+
+    const input = example(3);
+    for (const name of ['s1', 's2', 's3', 's4']) {
+      input.releases.set(`plain/${name}`, ['1.0.0', '1.1.0']);
+      input.deployments.get('d').packages.set(`plain/${name}`, '1.0.0');
+    }
+    const plan = withoutWork(['choose', 'fill', 'check'], () => makePlan(input, policy));
+    assert.equal(plan.length, 3);
+    assert.equal(planProblem(input, plan), null);
+  });
+}
