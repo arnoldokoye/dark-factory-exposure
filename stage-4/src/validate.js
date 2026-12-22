@@ -80,9 +80,27 @@ export function compareStrings(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+// A number in JSON text follows one of these characters. Unless one has a sign, 16 digits, a
+// fraction or an exponent (or a string looks like it), every number is an exact plain integer.
+const UNUSUAL_NUMBER_RE = /(?:^|[:[,])\s*(?:-|\d{16}|\d+[.eE])/;
+
+/** Turns every number in a parsed `value` into a BigInt. */
+function withBigInts(value) {
+  if (typeof value === 'number') return BigInt(value);
+  if (value === null || typeof value !== 'object') return value;
+  for (const key of Object.keys(value)) {
+    const item = value[key];
+    if (typeof item === 'number') value[key] = BigInt(item);
+    else if (item !== null && typeof item === 'object') withBigInts(item);
+  }
+  return value;
+}
+
+/** JSON with integers as exact BigInts and any other number as NaN. */
 export function parseJsonTextExact(text) {
   if (typeof text !== 'string' || text.length === 0) return { ok: false };
   try {
+    if (!UNUSUAL_NUMBER_RE.test(text)) return { ok: true, value: withBigInts(JSON.parse(text)) };
     const value = JSON.parse(text, (_k, v, ctx) => {
       if (typeof v === 'number' && ctx && typeof ctx.source === 'string') {
         if (PLAIN_INT_RE.test(ctx.source)) {

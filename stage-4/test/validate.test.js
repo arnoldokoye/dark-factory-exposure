@@ -12,6 +12,7 @@ import {
   parseJsonBufferExact,
   stringifyJsonExact,
   validateAdvisoryBody,
+  parseJsonTextExact,
   validateReadDaysQuery,
   validateChangeBody,
   validateExposuresQuery,
@@ -418,3 +419,17 @@ test('Stage 3 validation: release requires, yank rejects requires, and as_of que
 });
 
 
+
+test('JSON integers of any size are exact, other numbers are not integers, whatever the path taken', () => {
+  const texts = ['0', '7', '-1', '-0', '1.0', '1e2', '[1,2]', '{"a":{"b":[1,{"c":2}]},"s":"1.5","t":null,"u":true}',
+    '{"a":9007199254740993}', '{"a":999999999999999}', '[ 1.5 ]', '{"a" : 12e1}', '{"id":"a:1.5","n":3}',
+    '{"__proto__":5}', '{"a":1,"a":2}', '[01]', '{', '"x', ''];
+  const shown = (v) => JSON.stringify(v, (_k, x) => (typeof x === 'bigint' ? `int ${x}` : typeof x === 'number' ? 'other' : x));
+  const plainly = (text) => {
+    try {
+      return shown(JSON.parse(text, (_k, v, { source }) => (typeof v !== 'number' ? v
+        : /^-?(0|[1-9][0-9]*)$/.test(source) ? BigInt(source) : Number.NaN)));
+    } catch { return undefined; }
+  };
+  for (const text of texts) assert.equal(shown(parseJsonTextExact(text).value), plainly(text), text);
+});

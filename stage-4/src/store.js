@@ -4,6 +4,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { State } from './state.js';
 import {
+  canonicalJson,
   hasExactKeys,
   isPlainObject,
   parseJsonTextExact,
@@ -21,40 +22,22 @@ const FORMATS = [STAGE1_EXPORT_FORMAT, STAGE2_EXPORT_FORMAT, STAGE3_EXPORT_FORMA
 export const EXPORT_VERSION = 1;
 const HEX64_RE = /^[0-9a-f]{64}$/;
 
-function updateCanonicalHash(hash, value) {
-  if (typeof value === 'bigint') {
-    hash.update(value.toString());
-    return;
-  }
-  if (value === null || typeof value !== 'object') {
-    hash.update(JSON.stringify(value));
-    return;
-  }
-  if (Array.isArray(value)) {
-    hash.update('[');
-    for (let i = 0; i < value.length; i++) {
-      if (i > 0) hash.update(',');
-      updateCanonicalHash(hash, value[i]);
-    }
-    hash.update(']');
-    return;
-  }
-  const keys = Object.keys(value).sort();
-  hash.update('{');
-  for (let i = 0; i < keys.length; i++) {
-    if (i > 0) hash.update(',');
-    const k = keys[i];
-    hash.update(JSON.stringify(k));
-    hash.update(':');
-    updateCanonicalHash(hash, value[k]);
-  }
-  hash.update('}');
-}
-
+/** The digest of `canonicalJson(value)`, fed piece by piece: an export may be too long for a string. */
 export function hashCanonical(value) {
   const hash = crypto.createHash('sha256');
-  updateCanonicalHash(hash, value);
-  return hash.digest('hex');
+  if (!isPlainObject(value)) return hash.update(canonicalJson(value)).digest('hex');
+  Object.keys(value).sort().forEach((key, i) => {
+    hash.update(`${i ? ',' : '{'}${JSON.stringify(key)}:`);
+    const item = value[key];
+    if (Array.isArray(item)) {
+      hash.update('[');
+      item.forEach((each, n) => hash.update((n ? ',' : '') + canonicalJson(each)));
+      hash.update(']');
+    } else {
+      hash.update(canonicalJson(item));
+    }
+  });
+  return hash.update(Object.keys(value).length ? '}' : '{}').digest('hex');
 }
 
 function mustParseExact(text) {

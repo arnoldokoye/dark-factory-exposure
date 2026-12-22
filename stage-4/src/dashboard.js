@@ -453,6 +453,14 @@ export const DASHBOARD_HTML = String.raw`<!DOCTYPE html>
     padding: 2px 7px;
   }
 
+  .badge-accepted {
+    background: var(--surface-subtle);
+    border-color: var(--border);
+    color: var(--text-muted);
+    font-size: 0.72rem;
+    padding: 2px 7px;
+  }
+
   .via-meta {
     margin-top: 2px;
     font-size: 0.78rem;
@@ -687,7 +695,7 @@ export const DASHBOARD_HTML = String.raw`<!DOCTYPE html>
       <article id="card-risk" class="kpi-card emphasis-risk">
         <span class="kpi-label">Total Risk</span>
         <span class="kpi-value" data-testid="summary-risk"></span>
-        <span class="kpi-help">Weighted risk (10&times; exploited, 5&times; overdue).</span>
+        <span class="kpi-help">Weighted risk (10&times; exploited, 5&times; overdue). Accepted risk counts 0.</span>
       </article>
 
       <article id="card-exploited" class="kpi-card">
@@ -1019,6 +1027,14 @@ export const DASHBOARD_HTML = String.raw`<!DOCTYPE html>
         subBadge.className = 'badge badge-sub';
         subBadge.textContent = '+ overdue';
         stateWrap.appendChild(subBadge);
+      }
+
+      if (exp.accepted_until !== null && exp.accepted_until !== undefined) {
+        const acceptedBadge = document.createElement('span');
+        acceptedBadge.className = 'badge badge-accepted';
+        acceptedBadge.setAttribute('data-testid', baseId + '-accepted');
+        acceptedBadge.textContent = 'risk accepted until day ' + String(exp.accepted_until);
+        stateWrap.appendChild(acceptedBadge);
       }
 
       tdState.appendChild(stateWrap);

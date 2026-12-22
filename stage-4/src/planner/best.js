@@ -297,6 +297,7 @@ function takeBest(sites, draft, options) {
   const paid = new Set();          // names of the slots in use
   const offers = new Map();        // names of its slots -> the offer
   const using = new Map();         // slot name -> the bundles that need it
+  const offering = new Map();      // slot name -> the offers it is part of
   const bySite = new Map();
   const list = (site) => {
     bySite.set(site, bundlesOf(site, draft, options));
@@ -306,17 +307,24 @@ function takeBest(sites, draft, options) {
         using.get(slot).add(bundle);
       }
       const name = [...bundle.slots].sort().join('|');
-      if (!offers.has(name)) offers.set(name, { slots: bundle.slots, order: offers.size });
+      if (!offers.has(name)) {
+        const offer = { slots: bundle.slots };
+        offers.set(name, offer);
+        for (const slot of offer.slots) {
+          if (!offering.has(slot)) offering.set(slot, new Set());
+          offering.get(slot).add(offer);
+        }
+      }
       offers.get(name).stale = true;
     }
   };
+  const touch = (slot) => { for (const offer of offering.get(slot)) offer.stale = true; };
   const drop = (site) => {
     for (const bundle of bySite.get(site)) for (const slot of bundle.slots) {
       using.get(slot).delete(bundle);
-      touched.add(slot);
+      touch(slot);
     }
   };
-  let touched = new Set();
   for (const site of sites) list(site);
 
   /** The best bundle of each deployment that `offer` would pay for in full. */
@@ -331,11 +339,15 @@ function takeBest(sites, draft, options) {
   for (;;) {
     let winner = null;
     for (const [name, offer] of offers) {
-      if (offer.stale || offer.slots.some((slot) => touched.has(slot))) {
+      if (offer.stale) {
         offer.stale = false;
         offer.cost = offer.slots.filter((slot) => !paid.has(slot)).length;
         offer.worth = sum([...members(offer).values()].map((bundle) => bundle.value));
-        if (offer.worth <= 0) { offers.delete(name); continue; }
+        if (offer.worth <= 0) {
+          offers.delete(name);
+          for (const slot of offer.slots) offering.get(slot).delete(offer);
+          continue;
+        }
       }
       if (offer.cost > draft.left) continue;
       const rate = offer.cost ? offer.worth / offer.cost : Infinity;
@@ -343,8 +355,10 @@ function takeBest(sites, draft, options) {
     }
     if (!winner) return;
     const taken = [...members(winner).values()];
-    touched = new Set(winner.slots);
-    for (const slot of winner.slots) paid.add(slot);
+    for (const slot of winner.slots) {
+      paid.add(slot);
+      touch(slot);
+    }
     for (const bundle of taken) {
       draft.take(bundle);
       drop(bundle.site);

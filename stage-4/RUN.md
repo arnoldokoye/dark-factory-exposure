@@ -1,16 +1,16 @@
-# Exposure — Stage 3
+# Exposure — Stage 4
 
 Self-contained HTTP service and operations dashboard built on Node 22 (`node:22.16-alpine`) with zero external dependencies and SQLite WAL persistence (`PRAGMA synchronous = FULL`).
 
-Supports multi-ecosystem packages (`plain`, `wren`, `heron`, `crane`), release dependency requirements (`requires`), top-level exposure attribution (`via`), coordinated set-upgrade planning (Rules 3 & 4), historical point-in-time queries (`as_of` on `/deployments/{id}`, `/exposures`, and `/summary`), Stage-1/Stage-2/Stage-3 export upgrades (`POST /_test/import`), and a bundled operations dashboard (`GET /dashboard`).
+Supports multi-ecosystem packages (`plain`, `wren`, `heron`, `crane`), release dependency requirements (`requires`), top-level exposure attribution (`via`), coordinated set-upgrade planning (Rules 3 & 4), historical point-in-time queries (`as_of` on `/deployments/{id}`, `/exposures`, and `/summary`; `known` on the last two), amended and withdrawn advisories, exploits flagged late (`since`), scans up to 14 days late, accepted risk (`POST /acceptances`), Stage-1 to Stage-4 export imports (`POST /_test/import`), and a bundled operations dashboard (`GET /dashboard`).
 
 ## Build and Run (Docker)
 
-From this directory (`stage-3/`):
+From this directory (`stage-4/`):
 
 ```sh
-docker build -t exposure-stage-3 .
-docker run --name exposure-stage-3 -p 8080:8080 -e PORT=8080 exposure-stage-3
+docker build -t exposure-stage-4 .
+docker run --name exposure-stage-4 -p 8080:8080 -e PORT=8080 exposure-stage-4
 ```
 
 Wait until ready:
