@@ -15,6 +15,9 @@
 //  5. Sets. Requirements may let an upgrade go only together with others of its deployment. What is
 //     ranked is then the whole set, by its value for each slot not paid yet; all deployments whose
 //     sets need the same shared slots gain from them together.
+//  6. Doubt. An upgrade planned before may be done and not reported yet, and a team may fail to
+//     carry one out. Values shrink by both chances (follow.js). Accepted risk weighs nothing
+//     while it is accepted.
 //
 // What a slot already pays for is then used in full: every deployment that gains anything joins it,
 // and so does one that is merely behind, since advisories mostly hit old releases. Slots nothing
@@ -25,7 +28,8 @@
 // plan is reproducible.
 import { compareVersions, packageKey } from '../versions.js';
 import { Paid, buildCatalog, covers, oldestCloser, positionOf, upgradeTo } from './catalog.js';
-import { EXPLOITED_FACTOR, OVERDUE_FACTOR, byText, isOpen } from './common.js';
+import { EXPLOITED_FACTOR, OVERDUE_FACTOR, byText, isAccepted, isOpen } from './common.js';
+import { followUp } from './follow.js';
 import { INCONCLUSIVE, Site, WORK, allowWork } from './site.js';
 
 const WEEK = 7;                  // lookahead: every deployment has a window within a week
@@ -89,22 +93,26 @@ function packageModel(entry, advisories, spans, day) {
   return { entry, steps, hitting, newest, newestOffered, jobs: [] };
 }
 
-/** `row` for an exposure that is or falls overdue this week, else `row` itself. The variants, one
- *  per day of the week on which that starts, are shared by all deployments. */
+/** `row` for an exposure that is accepted, or is or falls overdue this week, else `row` itself. The
+ *  variants, by the days on which either ends or starts, are shared by all deployments. */
 function rowFor(row, exposure, day) {
-  if (!exposure || exposure.fix_by >= day + WEEK - 1) return row;
-  const start = Math.max(0, exposure.fix_by + 1 - day);
-  if (!row.late[start]) {
-    const days = row.fresh.map((weight, ahead) => (ahead >= start ? weight * OVERDUE_FACTOR : weight));
-    row.late[start] = { ...row, fresh: days, total: unitsOf(days) };
+  if (!exposure) return row;
+  const start = Math.min(WEEK, Math.max(0, exposure.fix_by + 1 - day));
+  const quiet = isAccepted(exposure, day) ? Math.min(WEEK, exposure.accepted_until + 1 - day) : 0;
+  if (start === WEEK && quiet === 0) return row;
+  const variant = quiet * (WEEK + 1) + start;
+  if (!row.late[variant]) {
+    const days = row.fresh.map((weight, ahead) => (
+      ahead < quiet ? 0 : ahead >= start ? weight * OVERDUE_FACTOR : weight));
+    row.late[variant] = { ...row, fresh: days, total: unitsOf(days) };
   }
-  return row.late[start];
+  return row.late[variant];
 }
 
 /** What is known of one package on one deployment. `savings(rows)[t]` is the weight saved over the
  *  rest of the week when the upgrade that leaves the advisories `rows` is made in t days, and
  *  `to` the version that leaves least. `hit` tells whether an advisory covers what runs. */
-function jobOf(model, deployment, open, day) {
+function jobOf(model, deployment, open, day, needed) {
   const { entry, newest, hitting } = model;
   const from = positionOf(entry, deployment.packages.get(entry.key));
   if (entry.nextOffered[from + 1] > newest) return null;
@@ -125,7 +133,7 @@ function jobOf(model, deployment, open, day) {
     const result = new Array(WEEK).fill(0);
     let rest = 0;
     for (let t = WEEK - 1; t >= 0; t -= 1) {
-      rest += daily[t] * deployment.criticality * life;
+      rest += daily[t] * deployment.criticality * life * needed;
       result[t] = rest;
     }
     return result;
@@ -247,7 +255,7 @@ class Draft {
 }
 
 /** What moving `pack` to `at` today adds over leaving it for later. */
-const gainOf = (pack, at) => (pack.job ? pack.job.todayAt(at) - PATIENCE * pack.job.waiting : 0);
+const gainOf = ({ job }, at) => (job ? job.carried * (job.todayAt(at) - PATIENCE * job.waiting) : 0);
 
 /** Slot names of a bundle: what it needs paid. */
 const slotsOf = ({ site, moves }) => moves.map(([{ entry }, at]) =>
@@ -415,6 +423,7 @@ export function planBest(input, catalog = buildCatalog(input)) {
     models.set(key, model);
   }
 
+  const follow = followUp(input);
   const jobs = [];                 // of exposed packages
   const sites = [];                // the deployments a plan may upgrade today
   for (const deployment of deployments.values()) {
@@ -429,8 +438,9 @@ export function planBest(input, catalog = buildCatalog(input)) {
     for (const key of deployment.packages.keys()) {
       const model = models.get(key);
       if (!site && !model.hitting(positionOf(model.entry, deployment.packages.get(key))).length) continue;
-      const job = jobOf(model, deployment, open, day);
+      const job = jobOf(model, deployment, open, day, follow.needed(deployment, key));
       if (!job) continue;
+      job.carried = follow.carried(deployment, key);
       if (site) site.packs.get(model.entry).job = job;
       if (!job.hit) continue;
       job.days = days;
@@ -439,7 +449,8 @@ export function planBest(input, catalog = buildCatalog(input)) {
     }
     if (!site) continue;
     for (const pack of site.packs.values()) if (pack.job) pack.job.closing = [];
-    for (const advisoryId of open.keys()) {
+    for (const [advisoryId, exposure] of open) {
+      if (isAccepted(exposure, day)) continue;
       const { ecosystem, package: name } = advisories.get(advisoryId);
       site.packs.get(catalog.packages.get(packageKey(ecosystem, name))).job?.closing.push(catalog.spans.get(advisoryId));
     }

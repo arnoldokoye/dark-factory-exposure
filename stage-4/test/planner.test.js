@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { UNPROVEN, planProblem } from '../src/planner/check.js';
+import { followUp } from '../src/planner/follow.js';
 import { daysToFix } from '../src/planner/common.js';
 import { makePlan } from '../src/planner/index.js';
 import { Paid, buildCatalog, oldestCloser, positionOf } from '../src/planner/catalog.js';
@@ -536,3 +537,81 @@ for (const policy of ['start', 'best']) {
     assert.equal(planProblem(input, plan), null);
   });
 }
+
+for (const policy of ['start', 'best']) {
+  test(`${policy}: an exposure accepted on the plan's day is not owed`, () => {
+    const input = world({
+      slots: 2, deployments: [['a', { x: '1.0.0' }], ['b', { x: '1.0.0' }]],
+      releases: { x: ['1.0.0', '1.2.0'] }, advisories: [['A', 'x', RANGE, 30]],
+    });
+    const accepted = (until) => {
+      input.exposures.get('a').get('A').accepted_until = until;
+      return short(makePlan(input, policy)).sort();
+    };
+    // best may use the free slot all the same
+    assert.deepEqual(accepted(7), policy === 'start' ? ['b x 1.2.0'] : ['a x 1.2.0', 'b x 1.2.0'], 'until counts');
+    assert.equal(planProblem(input, makePlan(input, policy)), null);
+    assert.deepEqual(accepted(null), ['a x 1.2.0', 'b x 1.2.0']);
+    assert.deepEqual(accepted(6), ['a x 1.2.0', 'b x 1.2.0'], 'over since yesterday');
+    assert.match(planProblem(input, []), /could be closed/);
+    input.exposures.get('a').get('A').accepted_until = 20;
+    input.exposures.get('b').get('A').accepted_until = 7;
+    assert.equal(planProblem(input, []), null);
+  });
+}
+
+test('best: a slot goes to work that is owed before work whose risk is accepted', () => {
+  const input = world({
+    slots: 1, deployments: [['a', { x: '1.0.0' }, { criticality: 5 }], ['b', { x: '1.0.0' }]],
+    releases: { x: ['1.0.0', '1.2.0'] }, advisories: [['A', 'x', RANGE, 30]],
+  });
+  assert.deepEqual(short(makePlan(input, 'best')), ['a x 1.2.0']);
+  input.exposures.get('a').get('A').accepted_until = 30;
+  assert.deepEqual(short(makePlan(input, 'best')), ['b x 1.2.0']);
+});
+
+/** Two like deployments of teams T and U; yesterday's plan upgraded those in `planned`. */
+function followed(planned, reports, extra = {}) {
+  const input = world({
+    day: 7, slots: 1, deployments: [['a', { x: '1.0.0' }, { team_id: 'T', criticality: 5 }], ['b', { x: '1.0.0' }, { team_id: 'U', criticality: 4 }]],
+    releases: { x: ['1.0.0', '1.2.0'] }, advisories: [['A', 'x', RANGE, 50, { published_day: 0 }]],
+    plans: new Map([[6, { day: 6, slots: 1, upgrades: planned.map((id) => ({ deployment_id: id, ecosystem: 'plain', package: 'x', version: '1.2.0' })) }]]),
+    ...extra,
+  });
+  const scan = (day) => ({ day, heard: day, packages: new Map([['plain/x', '1.0.0']]) });
+  input.reports = new Map([['a', [0, ...reports].map(scan)], ['b', [scan(0)]]]);
+  return input;
+}
+
+test('an upgrade without a result may be done: it is needed less, but no less lawful', () => {
+  const input = followed(['a'], []);
+  const { needed } = followUp(input);
+  const chance = needed(input.deployments.get('a'), 'plain/x');
+  assert.ok(chance > 0.3 && chance < 0.9, `${chance}`);
+  assert.equal(needed(input.deployments.get('b'), 'plain/x'), 1);
+  assert.deepEqual(short(makePlan(input, 'best')), ['b x 1.2.0'], 'the other one is surely needed');
+  input.slots = 2;
+  assert.equal(makePlan(input, 'best').length, 2, 'rule 4 goes by what was reported');
+});
+
+test('a scan after the plan settles that an upgrade failed', () => {
+  const input = followed(['a'], [7]);
+  assert.equal(followUp(input).needed(input.deployments.get('a'), 'plain/x'), 1);
+  assert.deepEqual(short(makePlan(input, 'best')), ['a x 1.2.0']);
+});
+
+test('a team none of whose upgrades show results is expected to fail again', () => {
+  const ids = ['a', 'b', 'c', 'd'];
+  const input = followed(ids, [], {
+    deployments: [...ids, 'e'].map((id) => [id, { x: '1.0.0' }, { team_id: id === 'e' ? 'U' : 'T' }]) });
+  const { carried } = followUp(input);
+  assert.ok(carried(input.deployments.get('a')) < 0.5);
+  assert.ok(carried(input.deployments.get('e')) > 0.8);
+});
+
+test('without reports or earlier upgrades every upgrade counts in full', () => {
+  for (const input of [{ ...followed(['a'], []), reports: undefined }, { ...followed([], []) }]) {
+    const { needed, carried } = followUp(input);
+    assert.equal(needed(input.deployments.get('a'), 'plain/x') * carried(input.deployments.get('a')), 1);
+  }
+});

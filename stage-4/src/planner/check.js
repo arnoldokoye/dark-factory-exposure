@@ -1,8 +1,8 @@
 // Rules 3 and 4 of spec section 1 with the slots, yanks and freezes of stage 2 and the requirements
-// of stage 3, checked on a finished plan.
+// of stage 3, checked on a finished plan. Accepted exposures (stage 4) do not count for rule 4.
 import { packageKey } from '../versions.js';
 import { Paid, buildCatalog, covers, isOffered, oldestCloser, positionOf, upgradeTo } from './catalog.js';
-import { isOpen, pairKey } from './common.js';
+import { isAccepted, isOpen, pairKey } from './common.js';
 import { INCONCLUSIVE, Site, WORK, allowWork, ranOut } from './site.js';
 
 const FREE_SLOT = 'a free slot';
@@ -56,7 +56,8 @@ export function planProblem(input, upgrades, catalog = buildCatalog(input)) {
     if (!isOpen(input, deployments.get(id), day)) continue;
     const site = siteOf(id);
     const closing = new Map();     // package -> the spans of its open exposures that might close
-    for (const advisoryId of open.keys()) {
+    for (const [advisoryId, exposure] of open) {
+      if (isAccepted(exposure, day)) continue;
       const { ecosystem, package: name } = advisories.get(advisoryId);
       const pack = site.packs.get(catalog.packages.get(packageKey(ecosystem, name)));
       const spans = catalog.spans.get(advisoryId);

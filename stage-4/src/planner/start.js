@@ -1,9 +1,9 @@
 // The starting policy: spec section 14 with the changes of stage 2 (shared slots, yanks, freezes)
 // and of stage 3 (an upgrade must keep requirements, and what no single upgrade closes may be
-// closed by a set).
+// closed by a set). Stage 4 leaves accepted exposures off the list.
 import { packageKey } from '../versions.js';
 import { Paid, buildCatalog, covers, oldestCloser, upgradeTo } from './catalog.js';
-import { byText, isOpen, weightOn } from './common.js';
+import { byText, isAccepted, isOpen, weightOn } from './common.js';
 import { INCONCLUSIVE, Site, WORK, allowWork } from './site.js';
 
 /** The exposures some release might close: by weight, then deployment, then advisory. */
@@ -21,14 +21,15 @@ function rankedExposures(input, catalog) {
     if (!isOpen(input, deployment, day)) return;
     const site = new Site(catalog, deployment);
     site.exposures = [];
-    for (const [advisoryId, { fix_by: fixBy }] of exposures.get(deploymentId)) {
+    for (const [advisoryId, exposure] of exposures.get(deploymentId)) {
+      if (isAccepted(exposure, day)) continue;
       const { advisory, order, entry, spans, closers } = facts.get(advisoryId);
       const pack = site.packs.get(entry);
       if (!closers.has(pack.from)) closers.set(pack.from, oldestCloser(entry.nextOffered, pack.from, spans));
       if (closers.get(pack.from) < 0) continue;
       ranked.push({
         site, pack, spans, deploymentOrder, order, alone: closers.get(pack.from),
-        weight: weightOn(day, deployment.criticality, advisory, fixBy),
+        weight: weightOn(day, deployment.criticality, advisory, exposure.fix_by),
       });
     }
   });

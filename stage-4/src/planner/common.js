@@ -10,6 +10,10 @@ export function daysToFix(severity) {
   return severity >= 40 ? 90 : 180;
 }
 
+/** Whether the risk of an open exposure is accepted on `day`: rule 4 does not count it then, and
+ *  it weighs nothing. */
+export const isAccepted = ({ accepted_until: until }, day) => (until ?? null) !== null && until >= day;
+
 /** Whether a plan may upgrade `deployment` on `day`: in its windows and not frozen. */
 export function isOpen({ freezes }, deployment, day) {
   if (!deployment.windows.includes(day % 7)) return false;
@@ -37,7 +41,7 @@ export function withSmallDays(input) {
   if (typeof input.day === 'number' && input.day <= NUMBERS_ARE_EXACT) return input;
   const today = BigInt(input.day);
   const start = today - today % 7n;
-  const near = (day) => (day === null ? null : Number(BigInt(day) - start));
+  const near = (day) => ((day ?? null) === null ? null : Number(BigInt(day) - start));
   const mapped = (rows, change) => new Map([...rows].map(([key, row]) => [key, change(row)]));
   return {
     ...input,
@@ -45,9 +49,11 @@ export function withSmallDays(input) {
     advisories: mapped(input.advisories, (row) => ({
       ...row, published_day: near(row.published_day), exploited_day: near(row.exploited_day) })),
     exposures: mapped(input.exposures, (open) => mapped(open, (row) => ({
-      opened_day: near(row.opened_day), fix_by: near(row.fix_by) }))),
+      opened_day: near(row.opened_day), fix_by: near(row.fix_by), accepted_until: near(row.accepted_until) }))),
     freezes: mapped(input.freezes ?? [], (list) => list.map(({ from, until }) => ({
       from: near(from), until: near(until) }))),
-    plans: mapped(input.plans ?? [], (row) => ({ slots: row.slots, day: near(row.day) })),
+    plans: mapped(input.plans ?? [], (row) => ({ ...row, day: near(row.day) })),
+    reports: mapped(input.reports ?? [], (list) => list.map((scan) => ({
+      ...scan, day: near(scan.day), heard: near(scan.heard) }))),
   };
 }
