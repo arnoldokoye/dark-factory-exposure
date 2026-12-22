@@ -13,24 +13,31 @@ const MOST_STEPS = 60_000;       // of set search in one plan; the worst case is
 
 const has = (bits, at) => (bits[at >> 5] >>> (at & 31)) & 1;
 
+/** Whether position `v` of the package `rows` starts from goes with `w` of the other one. */
+const goes = ({ bits, width }, v, w) => (bits[v * width + (w >> 5)] >>> (w & 31)) & 1;
+
+/** Whether `open` and the position `at` are all in `allowed`. */
+function covers(allowed, open, at) {
+  for (let j = 0; j < open.length; j += 1) if ((open[j] & ~allowed[j]) !== 0) return false;
+  return has(allowed, at) === 1;
+}
+
 /** The positions of a related package `other` that go with one of the positions `cur` of `pack`, or
  *  with `pack` staying where it is unless it is forced to move; null when that is all of `open`
  *  and the place where `other` stands. The result is good until the next call. */
-function allowedBy({ at, forced }, cur, rows, other, open) {
-  const width = open.length;
+function allowedBy({ at, forced }, cur, { bits, width }, other, open) {
   const allowed = scratch.length === width ? scratch : (scratch = new Int32Array(width));
-  if (forced) allowed.fill(0);
-  else allowed.set(rows[at]);
-  const covered = () => {
-    for (let j = 0; j < width; j += 1) if ((open[j] & ~allowed[j]) !== 0) return false;
-    return has(allowed, other.at) === 1;
-  };
-  if (!forced && covered()) return null;
+  for (let j = 0; j < width; j += 1) allowed[j] = forced ? 0 : bits[at * width + j];
+  if (!forced && covers(allowed, open, other.at)) return null;
   for (let i = 0; i < cur.length; i += 1) {
     for (let word = cur[i]; word !== 0; word &= word - 1) {
-      const row = rows[i * 32 + 31 - Math.clz32(word & -word)];
-      for (let j = 0; j < width; j += 1) allowed[j] |= row[j];
-      if (covered()) return null;
+      const row = (i * 32 + 31 - Math.clz32(word & -word)) * width;
+      let added = 0;
+      for (let j = 0; j < width; j += 1) {
+        added |= bits[row + j] & ~allowed[j];
+        allowed[j] |= bits[row + j];
+      }
+      if (added !== 0 && covers(allowed, open, other.at)) return null;
     }
   }
   return allowed;
@@ -62,15 +69,15 @@ function pairRows(catalog, a, b) {
     const width = (b.versions.length + 31) >> 5;
     const wanted = b.users.has(a) ? a.needs.map((needs) => needs.get(b)) : [];
     const wants = a.users.has(b) ? b.needs.map((needs) => needs.get(a)) : [];
-    known.set(b, a.versions.map((_, v) => {
-      const row = new Int32Array(width);
+    const bits = new Int32Array(width * a.versions.length);
+    for (let v = 0; v < a.versions.length; v += 1) {
       const [from, to] = wanted[v] ?? [0, b.versions.length];
       for (let w = from; w < to; w += 1) {
         const back = wants[w];
-        if (!back || (v >= back[0] && v < back[1])) row[w >> 5] |= 1 << (w & 31);
+        if (!back || (v >= back[0] && v < back[1])) bits[v * width + (w >> 5)] |= 1 << (w & 31);
       }
-      return row;
-    }));
+    }
+    known.set(b, { bits, width });
   }
   return known.get(b);
 }
@@ -105,6 +112,7 @@ export class Site {
       pack.alone = !pack.near.length && !entry.deps.size && !entry.impossible.size;
     }
     this.narrowed = false;
+    this.pending = [];             // packages moved since the candidates were last narrowed
   }
 
   move(pack, to) {
@@ -116,7 +124,7 @@ export class Site {
     pack.bits = new Int32Array(pack.bits.length);
     pack.changed += 1;
     pack.count = 0;
-    this.narrow([pack]);
+    this.pending.push(pack);
   }
 
   /** A requirement on or of a moved package that does not hold, in words, or null. */
@@ -125,7 +133,7 @@ export class Site {
       if (!moved) continue;
       const name = `${entry.key} ${entry.versions[at]}`;
       if (!isComplete(this.packs, entry, at)) return `${name} requires a package that does not run`;
-      const other = near.find(({ pack, rows }) => !has(rows[at], pack.at))?.pack;
+      const other = near.find(({ pack, rows }) => !goes(rows, at, pack.at))?.pack;
       if (other) return `${name} does not go with ${other.entry.key} ${other.entry.versions[other.at]}`;
     }
     return null;
@@ -148,8 +156,8 @@ export class Site {
       pack.whole ??= this.offered(pack);
       const bits = pack.whole.slice();
       for (const { pack: other, back } of pack.near) {
-        const row = back[other.at];
-        for (let i = 0; i < bits.length; i += 1) bits[i] &= row[i];
+        const row = other.at * back.width;
+        for (let i = 0; i < bits.length; i += 1) bits[i] &= back.bits[row + i];
       }
       pack.singles = nextOf(bits, pack.entry.versions.length);
     }
@@ -170,7 +178,9 @@ export class Site {
     return pack.next;
   }
 
+  /** Brings the candidates of every package up to date. */
   prepare() {
+    if (this.pending.length) this.narrow(this.pending.splice(0));
     if (this.narrowed) return;
     this.narrowed = true;
     const related = [...this.packs.values()].filter((pack) => !pack.alone);
@@ -220,7 +230,7 @@ export class Site {
         for (const { pack: other, rows } of pack.near) {
           for (let i = 0; i < other.bits.length; i += 1) {
             const own = other.at >> 5 === i ? 1 << (other.at & 31) : 0;
-            kind += `${rows[at][i] & (other.bits[i] | own)},`;
+            kind += `${rows.bits[at * rows.width + i] & (other.bits[i] | own)},`;
           }
         }
         pack.kinds.set(at, kind);
@@ -312,7 +322,7 @@ export class Site {
     for (const [pack, to] of rest) {
       for (const { pack: other, rows } of pack.near) {
         const at = other.pick >= 0 ? other.pick : rest.get(other) ?? other.at;
-        if (!has(rows[to], at)) return null;
+        if (!goes(rows, to, at)) return null;
       }
     }
     return [...this.picked(), ...rest];
@@ -418,7 +428,7 @@ export class Site {
     let cost = paid.cost(pack.entry, at);
     let count = 1;
     for (const { pack: other, rows } of pack.near) {
-      if (has(rows[at], other.at)) continue;
+      if (goes(rows, at, other.at)) continue;
       count += 1;
       if (other.moved) cost = Infinity;
       else if (!paid.targets.has(other.entry)) cost += 1;
@@ -441,8 +451,8 @@ export class Site {
     const bits = pack.cur.slice();
     for (const { pack: other, back } of pack.near) {
       if (other.pick >= 0 || other.forced) continue;
-      const row = back[other.at];
-      for (let i = 0; i < bits.length; i += 1) bits[i] &= row[i];
+      const row = other.at * back.width;
+      for (let i = 0; i < bits.length; i += 1) bits[i] &= back.bits[row + i];
     }
     return bits;
   }
