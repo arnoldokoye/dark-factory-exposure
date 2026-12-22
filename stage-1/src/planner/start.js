@@ -1,7 +1,9 @@
 // The starting policy, exactly as spec section 14 words it.
-import { byText, inWindow, oldestCloser, pairKey, weightOn } from './common.js';
+import { buildCatalog, oldestCloser } from './catalog.js';
+import { byText, inWindow, pairKey, weightOn } from './common.js';
 
-export function planStart({ day, slots, deployments, releases, advisories, exposures }) {
+export function planStart(input, catalog = buildCatalog(input)) {
+  const { day, slots, deployments, advisories, exposures } = input;
   const ranked = [];
   for (const [deploymentId, open] of exposures) {
     const deployment = deployments.get(deploymentId);
@@ -9,7 +11,7 @@ export function planStart({ day, slots, deployments, releases, advisories, expos
     for (const [advisoryId, exposure] of open) {
       const advisory = advisories.get(advisoryId);
       const running = deployment.packages.get(advisory.package);
-      const version = oldestCloser(releases.get(advisory.package), running, advisory);
+      const version = oldestCloser(catalog, running, advisory);
       if (version === null) continue;
       ranked.push({
         deploymentId, advisoryId, package: advisory.package, version,

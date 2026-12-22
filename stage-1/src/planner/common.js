@@ -1,5 +1,4 @@
-// Facts both policies and the plan checker share. Everything here is a pure function.
-import { compareVersions, inside } from '../versions.js';
+// Facts the policies and the plan checker share. Everything here is a pure function.
 
 export const EXPLOITED_FACTOR = 10;
 export const OVERDUE_FACTOR = 5;
@@ -24,12 +23,24 @@ export function weightOn(day, criticality, advisory, fixBy) {
     * (exploited ? EXPLOITED_FACTOR : 1) * (day > fixBy ? OVERDUE_FACTOR : 1);
 }
 
-/** The oldest release newer than `running` outside every range of `advisory`, or null. */
-export function oldestCloser(releases, running, advisory) {
-  let oldest = null;
-  for (const version of releases ?? []) {
-    if (compareVersions(version, running) > 0 && !inside(version, advisory.ranges)
-      && (oldest === null || compareVersions(version, oldest) < 0)) oldest = version;
-  }
-  return oldest;
+const NUMBERS_ARE_EXACT = Number.MAX_SAFE_INTEGER - 1000;
+
+/** `input` with days near zero when its own days are BigInts or too large for exact numbers.
+ *  Only differences between days and the day of the week matter to a plan, so a shift by whole
+ *  weeks changes nothing. */
+export function withSmallDays(input) {
+  if (typeof input.day === 'number' && input.day <= NUMBERS_ARE_EXACT) return input;
+  const today = BigInt(input.day);
+  const start = today - today % 7n;
+  const near = (day) => (day === null ? null : Number(BigInt(day) - start));
+  const mapped = (rows, change) => new Map([...rows].map(([key, row]) => [key, change(row)]));
+  return {
+    ...input,
+    day: near(today),
+    advisories: mapped(input.advisories, (row) => ({
+      ...row, published_day: near(row.published_day), exploited_day: near(row.exploited_day) })),
+    exposures: mapped(input.exposures, (open) => mapped(open, (row) => ({
+      opened_day: near(row.opened_day), fix_by: near(row.fix_by) }))),
+    plans: mapped(input.plans ?? [], (row) => ({ slots: row.slots, day: near(row.day) })),
+  };
 }

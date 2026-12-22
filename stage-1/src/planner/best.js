@@ -13,10 +13,9 @@
 //
 // The slots of coming days are not known; the model takes those of the latest plan on the same day
 // of the week, or else the average seen so far. Work is bounded by counts, never by a clock, so a plan is reproducible.
-import { compareVersions, inside } from '../versions.js';
-import {
-  EXPLOITED_FACTOR, OVERDUE_FACTOR, byText, daysToFix, inWindow, oldestCloser,
-} from './common.js';
+import { compareVersions } from '../versions.js';
+import { buildCatalog, covers, oldestCloser } from './catalog.js';
+import { EXPLOITED_FACTOR, OVERDUE_FACTOR, byText, inWindow } from './common.js';
 
 const WEEK = 7;                  // lookahead: every deployment has a window within a week
 const EXPLOIT_DELAY = 10;        // days; scale of the delay from publication to first exploit
@@ -24,6 +23,7 @@ const FIX_DELAY = 2;             // days from an advisory to the release of its 
 const LONGEST_LIFE = 40;         // days an upgrade's saving counts at most
 const PRIOR = 0.5;               // weight of the all-package average in a package's advisory rate
 const PRICE_ROUNDS = 8;
+const UNITS = 1e6;               // week totals are whole millionths, so sums are exact in any order
 
 const sum = (values) => values.reduce((total, value) => total + value, 0);
 
@@ -39,68 +39,87 @@ function exploitFactors(advisory, day) {
     : 1 + (EXPLOITED_FACTOR - 1) * chance * (survives(age) - survives(age + ahead)) / unexploited));
 }
 
-/** What the plan needs to know of one package, shared by every deployment that runs it. */
-function packageModel(released, advisories, day) {
-  const versions = [...released].sort(compareVersions);
-  const newest = versions.at(-1);
-  const rows = advisories.map((advisory) => {
-    const factors = exploitFactors(advisory, day);
-    return {
-      advisory,
-      factors,
-      // not open yet, it would open today and could be overdue only after `daysToFix`
-      fresh: factors.map((f) => advisory.severity * f),
-      fixAnnounced: inside(newest, advisory.ranges) && advisory.ranges.some(
-        (range) => range.fixed !== null && compareVersions(range.fixed, newest) > 0),
-    };
-  });
-  return {
-    versions, rows, index: new Map(versions.map((version, i) => [version, i])),
-    hits: versions.map((version) => rows.filter((row) => inside(version, row.advisory.ranges))),
-  };
+const unitsOf = (days) => Math.round(sum(days) * UNITS);
+
+/** Adds `amount` to `steps` where `spans` begin and takes it off where they end. */
+function addSpans(steps, spans, amount) {
+  for (const [from, to] of spans) {
+    steps[from] += amount;
+    steps[to] -= amount;
+  }
 }
 
-/** Daily weight per unit of criticality over the coming week of one advisory on a deployment. */
-function weekOf(row, exposure, day) {
-  if (!exposure || exposure.fix_by >= day + WEEK - 1) return row.fresh;
-  return row.fresh.map((weight, ahead) => (day + ahead > exposure.fix_by
-    ? weight * OVERDUE_FACTOR : weight));
+/** What the plan needs to know of one package, shared by every deployment that runs it. */
+function packageModel({ versions, index }, advisories, spans, day) {
+  const newest = versions.length - 1;
+  const steps = new Float64Array(versions.length + 1);
+  const rows = advisories.map((advisory) => {
+    // as for an exposure that opens today: it is not overdue within the week
+    const fresh = exploitFactors(advisory, day).map((factor) => advisory.severity * factor);
+    const row = { advisory, fresh, total: unitsOf(fresh), late: [], spans: spans.get(advisory.advisory_id) };
+    row.fixAnnounced = covers(row.spans, newest) && advisory.ranges.some(
+      ({ fixed }) => fixed !== null && compareVersions(fixed, versions[newest]) > 0);
+    addSpans(steps, row.spans, row.total);
+    return row;
+  });
+  const hits = new Map();
+  const hitting = (at) => {        // the advisories that cover the release at position `at`
+    if (!hits.has(at)) hits.set(at, rows.filter((row) => covers(row.spans, at)));
+    return hits.get(at);
+  };
+  return { versions, index, rows, steps, hitting };
+}
+
+/** `row` for an exposure that is or falls overdue this week, else `row` itself. The variants, one
+ *  per day of the week on which that starts, are shared by all deployments. */
+function rowFor(row, exposure, day) {
+  if (!exposure || exposure.fix_by >= day + WEEK - 1) return row;
+  const start = Math.max(0, exposure.fix_by + 1 - day);
+  if (!row.late[start]) {
+    const days = row.fresh.map((weight, ahead) => (ahead >= start ? weight * OVERDUE_FACTOR : weight));
+    row.late[start] = { ...row, fresh: days, total: unitsOf(days) };
+  }
+  return row.late[start];
 }
 
 /** The best upgrade of one package on one deployment, or null when none is worth proposing. */
-function candidate(model, deployment, packageName, open, day, pressure) {
+function candidate(model, deployment, packageName, open, day) {
   const from = model.index.get(deployment.packages.get(packageName));
-  if (from === undefined || from === model.versions.length - 1 || !model.hits[from].length) return null;
+  const newest = model.versions.length - 1;
+  if (from === undefined || from === newest || !model.hitting(from).length) return null;
 
-  const weeks = new Map();
-  const week = (row) => {
-    let found = weeks.get(row);
-    if (!found) {
-      const days = weekOf(row, open.get(row.advisory.advisory_id), day);
-      found = { days, total: sum(days) };
-      weeks.set(row, found);
-    }
-    return found;
-  };
-  const totalOf = (rows) => rows.reduce((total, row) => total + week(row).total, 0);
+  // the shared picture, corrected for the exposures here that are or fall overdue this week
+  const late = new Map();
+  let steps = model.steps;
+  for (const row of model.hitting(from)) {
+    const here = rowFor(row, open.get(row.advisory.advisory_id), day);
+    if (here === row) continue;
+    late.set(row, here);
+    if (steps === model.steps) steps = model.steps.slice();
+    addSpans(steps, row.spans, here.total - row.total);
+  }
+  const local = (rows) => (late.size ? rows.map((row) => late.get(row) ?? row) : rows);
 
-  const now = totalOf(model.hits[from]);
+  let now = 0;
   let to = -1;
   let left = Infinity;
-  for (let i = model.versions.length - 1; i > from; i -= 1) {   // on a tie, the newest
-    const total = totalOf(model.hits[i]);
-    if (total < left) { left = total; to = i; }
+  for (let i = 0, covering = 0; i <= newest; i += 1) {
+    covering += steps[i];
+    if (i === from) now = covering;
+    if (i > from && covering <= left) { left = covering; to = i; }   // on a tie, the newest
   }
 
   // savings[t]: weight saved over the rest of the week when the upgrade is made in t days
-  const savings = (after) => {
+  const before = local(model.hitting(from));
+  const savings = (rows) => {
+    const after = local(rows);
     const daily = new Array(WEEK).fill(0);
-    for (const row of model.hits[from]) week(row).days.forEach((w, t) => { daily[t] += w; });
-    for (const row of after) week(row).days.forEach((w, t) => { daily[t] -= w; });
+    for (const row of before) for (let t = 0; t < WEEK; t += 1) daily[t] += row.fresh[t];
+    for (const row of after) for (let t = 0; t < WEEK; t += 1) daily[t] -= row.fresh[t];
     const saved = daily.reduce((total, w) => total + w, 0) / WEEK;
-    const remaining = after.reduce((total, row) => total + week(row).total, 0) / WEEK;
+    const remaining = after.reduce((total, row) => total + row.total, 0) / UNITS / WEEK;
     const life = saved <= 0 ? 1
-      : 1 / (1 / LONGEST_LIFE + pressure / saved + remaining / saved / WEEK);
+      : 1 / (1 / LONGEST_LIFE + model.pressure / saved + remaining / saved / WEEK);
     const result = new Array(WEEK + 1).fill(0);
     for (let t = WEEK - 1; t >= 0; t -= 1) {
       result[t] = result[t + 1] + daily[t] * deployment.criticality * life;
@@ -108,13 +127,13 @@ function candidate(model, deployment, packageName, open, day, pressure) {
     return result.slice(0, WEEK);
   };
 
-  const today = savings(model.hits[to]);
+  const today = savings(model.hitting(to));
   const later = [...today];
-  const awaited = model.hits[from].filter((row) => row.fixAnnounced);
+  const awaited = model.hitting(from).filter((row) => row.fixAnnounced);
   if (awaited.length) {
     const ready = Math.max(...awaited.map((row) =>
       Math.max(1, row.advisory.published_day + FIX_DELAY - day)));
-    const complete = savings(model.hits.at(-1).filter((row) => !row.fixAnnounced));
+    const complete = savings(model.hitting(newest).filter((row) => !row.fixAnnounced));
     for (let t = ready; t < WEEK; t += 1) later[t] = Math.max(later[t], complete[t]);
   }
   return {
@@ -136,8 +155,9 @@ function alternative(job, prices, except) {
 function expectedSlots(day, slots, plans) {
   const latest = new Map();        // day of the week -> [day, slots] of its latest plan
   for (const plan of plans?.values() ?? []) {
-    if (plan.day < day && plan.day >= (latest.get(plan.day % WEEK)?.[0] ?? 0)) {
-      latest.set(plan.day % WEEK, [plan.day, plan.slots]);
+    const weekday = ((plan.day % WEEK) + WEEK) % WEEK;   // a shifted day may be negative
+    if (plan.day < day && plan.day >= (latest.get(weekday)?.[0] ?? -Infinity)) {
+      latest.set(weekday, [plan.day, plan.slots]);
     }
   }
   latest.set(day % WEEK, [day, slots]);
@@ -159,7 +179,7 @@ function slotPrices(jobs, slots) {
   return prices;
 }
 
-export function planBest(input) {
+export function planBest(input, catalog = buildCatalog(input)) {
   const { day, slots, deployments, releases, advisories, exposures, plans } = input;
   if (slots === 0) return [];
   const published = new Map();
@@ -168,14 +188,16 @@ export function planBest(input) {
     published.get(advisory.package).push(advisory);
   }
   const meanSeverity = sum([...advisories.values()].map((a) => a.severity)) / Math.max(1, advisories.size);
+  let first = day;                 // rates count from the first advisory, not from day 0
+  for (const advisory of advisories.values()) first = Math.min(first, advisory.published_day);
   const usual = advisories.size / Math.max(1, releases.size);
 
   const models = new Map();
-  for (const [name, released] of releases) {
+  for (const [name, listed] of catalog.packages) {
     const known = published.get(name) ?? [];
-    const model = packageModel(released, known, day);
+    const model = packageModel(listed, known, catalog.spans, day);
     // severity a day this package's advisories are expected to add
-    model.pressure = meanSeverity * (known.length + PRIOR * usual) / ((1 + PRIOR) * (day + 1));
+    model.pressure = meanSeverity * (known.length + PRIOR * usual) / ((1 + PRIOR) * (day - first + 1));
     models.set(name, model);
   }
 
@@ -186,13 +208,13 @@ export function planBest(input) {
     const open = exposures.get(deployment.deployment_id) ?? new Map();
     for (const name of deployment.packages.keys()) {
       const model = models.get(name);
-      const job = model && candidate(model, deployment, name, open, day, model.pressure);
+      const job = model && candidate(model, deployment, name, open, day);
       if (job) jobs.push({ ...job, days });
     }
   }
 
   const prices = slotPrices(jobs, expectedSlots(day, slots, plans));
-  const ranked = jobs.filter((job) => job.days[0] === 0 && (job.gain > 0 || closes(job, input)));
+  const ranked = jobs.filter((job) => job.days[0] === 0 && (job.gain > 0 || closes(job, input, catalog)));
   for (const job of ranked) job.rank = job.today - alternative(job, prices, 0);
   ranked.sort((a, b) => b.rank - a.rank || b.today - a.today
     || byText(a.deployment_id, b.deployment_id) || byText(a.package, b.package));
@@ -201,11 +223,11 @@ export function planBest(input) {
 }
 
 /** Whether some allowed upgrade of the job's package closes an open exposure (rule 4). */
-function closes(job, { deployments, releases, advisories, exposures }) {
+function closes(job, { deployments, advisories, exposures }, catalog) {
   const running = deployments.get(job.deployment_id).packages.get(job.package);
   return [...(exposures.get(job.deployment_id)?.keys() ?? [])].some((id) => {
     const advisory = advisories.get(id);
     return advisory.package === job.package
-      && oldestCloser(releases.get(job.package), running, advisory) !== null;
+      && oldestCloser(catalog, running, advisory) !== null;
   });
 }

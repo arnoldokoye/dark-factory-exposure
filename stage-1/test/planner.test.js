@@ -3,7 +3,8 @@ import { test } from 'node:test';
 import { planProblem } from '../src/planner/check.js';
 import { daysToFix } from '../src/planner/common.js';
 import { makePlan } from '../src/planner/index.js';
-import { inside } from '../src/versions.js';
+import { compareVersions, inside } from '../src/versions.js';
+import { buildCatalog, oldestCloser } from '../src/planner/catalog.js';
 
 const RANGE = [{ introduced: '1.0.0', fixed: '1.2.0' }];
 
@@ -177,4 +178,66 @@ test('the checker sees each broken rule', () => {
   assert.match(planProblem(input, [up('a', 'y', '1.0.0')]), /not newer/);
   assert.match(planProblem(input, [up('a', 'x', '1.2.0'), up('a', 'x', '1.2.0')]), /twice/);
   assert.match(planProblem({ ...input, slots: 0 }, [up('a', 'x', '1.2.0')]), /slots/);
+});
+
+test('the catalog finds the same oldest closing release as reading section 14 word by word', () => {
+  for (let seed = 1; seed <= 500; seed += 1) {
+    const input = randomWorld(seed);
+    const catalog = buildCatalog(input);
+    for (const advisory of input.advisories.values()) {
+      advisory.ranges.push({ introduced: '1.1.1', fixed: '1.2.1' });       // overlaps and gaps
+    }
+    const wide = buildCatalog(input);
+    for (const advisory of input.advisories.values()) {
+      for (const running of input.releases.get(advisory.package) ?? []) {
+        for (const [ranges, known] of [[advisory.ranges.slice(0, 1), catalog], [advisory.ranges, wide]]) {
+          const expected = input.releases.get(advisory.package)
+            .filter((v) => compareVersions(v, running) > 0 && !inside(v, ranges)).sort(compareVersions)[0] ?? null;
+          assert.equal(oldestCloser(known, running, advisory), expected, `seed ${seed}`);
+        }
+      }
+    }
+  }
+});
+
+test('days as BigInts, or beyond exact numbers, plan like the same days shifted by whole weeks', () => {
+  const weeks = 7n * (2n ** 60n);
+  for (let seed = 1; seed <= 200; seed += 1) {
+    const input = randomWorld(seed);
+    const far = structuredClone(input);
+    const later = (day) => (day === null ? null : BigInt(day) + weeks);
+    far.day = later(far.day);
+    for (const a of far.advisories.values()) {
+      a.published_day = later(a.published_day);
+      a.exploited_day = later(a.exploited_day);
+    }
+    for (const open of far.exposures.values()) for (const e of open.values()) {
+      e.opened_day = later(e.opened_day);
+      e.fix_by = later(e.fix_by);
+    }
+    for (const plan of far.plans.values()) plan.day = later(plan.day);
+    for (const policy of ['start', 'best']) assert.deepEqual(makePlan(far, policy), makePlan(input, policy));
+  }
+});
+
+test('one package with nearly every release and every advisory still plans well within a second', () => {
+  const list = Array.from({ length: 2901 }, (_, i) => `1.${i}.0`);
+  const input = world({
+    day: 179, slots: 1000,
+    deployments: Array.from({ length: 300 }, (_, i) => [`d${i}`, { x: list[i] }]),
+    releases: { x: list },
+    advisories: Array.from({ length: 600 }, (_, i) => [`A${i}`, 'x',
+      Array.from({ length: 10 }, (__, r) => ({ introduced: `1.${r * 280}.0`, fixed: `1.${r * 280 + 270 - i % 9}.0` })),
+      40 + i % 61, { published_day: i % 179 }]),
+    opened: {},
+  });
+  for (const open of input.exposures.values()) for (const e of open.values()) e.fix_by = 100;
+  for (const policy of ['start', 'best']) {
+    const started = performance.now();
+    const upgrades = makePlan(input, policy);
+    const took = performance.now() - started;
+    assert.equal(planProblem(input, upgrades), null);
+    assert.ok(took < 700, `${policy} took ${took} ms`);
+    if (process.env.TIMING) console.error(policy, took);
+  }
 });
