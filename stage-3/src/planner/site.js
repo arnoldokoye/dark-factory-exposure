@@ -335,7 +335,7 @@ export class Site {
    *  Among sets of that size, the one with the fewest new slots, then with the oldest versions.
    *  With `any`, the first set found of whatever size, which is much faster. */
   smallestSet(pack, wanted, budget, paid, any = false) {
-    if (pack.moved || budget < 0) return null;
+    if (pack.moved || budget < (paid.targets.has(pack.entry) ? 0 : 1)) return null;
     if (pack.alone) return this.aloneTo(pack, wanted, budget, paid);
     const { catalog } = this;
     const impossible = [];
