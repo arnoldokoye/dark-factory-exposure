@@ -1,0 +1,442 @@
+import crypto from 'node:crypto';
+import { parseVersion, compareVersions } from './versions.js';
+
+export const ID_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
+export const PKG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const DIGITS_RE = /^[0-9]+$/;
+
+export function isPlainObject(v) {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+export function isSafeInt(v) {
+  return typeof v === 'number' && Number.isSafeInteger(v);
+}
+
+export function isNonEmptyString(v) {
+  return typeof v === 'string' && v.length > 0;
+}
+
+export function isValidId(v) {
+  return typeof v === 'string' && ID_RE.test(v);
+}
+
+export function isValidPackageName(v) {
+  return typeof v === 'string' && PKG_RE.test(v);
+}
+
+export function isValidVersion(v) {
+  return typeof v === 'string' && parseVersion(v) !== null;
+}
+
+export function hasOwn(obj, key) {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+export function hasExactKeys(obj, requiredKeys) {
+  const keys = Object.keys(obj);
+  if (keys.length !== requiredKeys.length) return false;
+  for (const k of requiredKeys) {
+    if (!hasOwn(obj, k)) return false;
+  }
+  return true;
+}
+
+export function hasOnlyKeys(obj, allowedSet) {
+  for (const k of Object.keys(obj)) {
+    if (!allowedSet.has(k)) return false;
+  }
+  return true;
+}
+
+export function compareStrings(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+export function canonicalJson(value) {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    let out = '[';
+    for (let i = 0; i < value.length; i++) {
+      if (i > 0) out += ',';
+      out += canonicalJson(value[i]);
+    }
+    return out + ']';
+  }
+  const keys = Object.keys(value).sort();
+  let out = '{';
+  for (let i = 0; i < keys.length; i++) {
+    if (i > 0) out += ',';
+    const k = keys[i];
+    out += JSON.stringify(k) + ':' + canonicalJson(value[k]);
+  }
+  return out + '}';
+}
+
+export function sha256Hex(text) {
+  return crypto.createHash('sha256').update(text).digest('hex');
+}
+
+function fail(message) {
+  return { ok: false, message };
+}
+
+function ok(value) {
+  return { ok: true, value };
+}
+
+export function extractBearerToken(rawHeaders) {
+  let found = null;
+  let count = 0;
+  for (let i = 0; i < rawHeaders.length; i += 2) {
+    if (rawHeaders[i].toLowerCase() === 'authorization') {
+      count++;
+      found = rawHeaders[i + 1];
+    }
+  }
+  if (count !== 1 || typeof found !== 'string') return null;
+  if (!found.startsWith('Bearer ')) return null;
+  const token = found.slice(7);
+  if (token.length === 0) return null;
+  return token;
+}
+
+export function extractIdempotencyKey(rawHeaders) {
+  let found = null;
+  let count = 0;
+  for (let i = 0; i < rawHeaders.length; i += 2) {
+    if (rawHeaders[i].toLowerCase() === 'idempotency-key') {
+      count++;
+      found = rawHeaders[i + 1];
+    }
+  }
+  if (count === 0) return fail('missing Idempotency-Key header');
+  if (count > 1) return fail('duplicate Idempotency-Key header');
+  if (typeof found !== 'string' || found.length < 1 || found.length > 200) {
+    return fail('Idempotency-Key must be 1 to 200 characters');
+  }
+  for (let i = 0; i < found.length; i++) {
+    const c = found.charCodeAt(i);
+    if (c < 0x20 || c === 0x7f) {
+      return fail('Idempotency-Key contains control characters');
+    }
+  }
+  return ok(found);
+}
+
+export function validateWindows(windows) {
+  if (!Array.isArray(windows) || windows.length === 0) {
+    return fail('windows must be a non-empty array');
+  }
+  const seen = new Set();
+  const out = [];
+  for (const w of windows) {
+    if (!isSafeInt(w) || w < 0 || w > 6) {
+      return fail('windows entries must be integers from 0 to 6');
+    }
+    if (seen.has(w)) {
+      return fail('windows entries must be distinct');
+    }
+    seen.add(w);
+    out.push(w);
+  }
+  return ok(out);
+}
+
+export function validateRanges(ranges) {
+  if (!Array.isArray(ranges) || ranges.length < 1 || ranges.length > 10) {
+    return fail('ranges must contain 1 to 10 items');
+  }
+  const out = [];
+  for (const r of ranges) {
+    if (!isPlainObject(r) || !hasExactKeys(r, ['introduced', 'fixed'])) {
+      return fail('each range must have introduced and fixed fields');
+    }
+    const { introduced, fixed } = r;
+    if (introduced !== null && !isValidVersion(introduced)) {
+      return fail('invalid range introduced version');
+    }
+    if (fixed !== null && !isValidVersion(fixed)) {
+      return fail('invalid range fixed version');
+    }
+    if (introduced !== null && fixed !== null && compareVersions(introduced, fixed) >= 0) {
+      return fail('range introduced must be older than fixed');
+    }
+    out.push({ introduced, fixed });
+  }
+  return ok(out);
+}
+
+export function validateResetBody(body) {
+  if (!isPlainObject(body) || !hasExactKeys(body, ['teams', 'deployments', 'feed_token', 'scanner_token', 'ops_token'])) {
+    return fail('invalid reset payload fields');
+  }
+  const { teams, deployments, feed_token, scanner_token, ops_token } = body;
+  if (!isNonEmptyString(feed_token) || !isNonEmptyString(scanner_token) || !isNonEmptyString(ops_token)) {
+    return fail('role tokens must be non-empty strings');
+  }
+  if (!Array.isArray(teams) || !Array.isArray(deployments)) {
+    return fail('teams and deployments must be arrays');
+  }
+
+  const tokenSet = new Set([feed_token, scanner_token, ops_token]);
+  if (tokenSet.size !== 3) {
+    return fail('tokens must be unique');
+  }
+
+  const teamIds = new Set();
+  const normTeams = [];
+  for (const t of teams) {
+    if (!isPlainObject(t) || !hasExactKeys(t, ['team_id', 'token'])) {
+      return fail('invalid team object');
+    }
+    if (!isValidId(t.team_id) || teamIds.has(t.team_id)) {
+      return fail('invalid or duplicate team_id');
+    }
+    if (!isNonEmptyString(t.token) || tokenSet.has(t.token)) {
+      return fail('invalid or duplicate team token');
+    }
+    teamIds.add(t.team_id);
+    tokenSet.add(t.token);
+    normTeams.push({ team_id: t.team_id, token: t.token });
+  }
+
+  const depIds = new Set();
+  const normDeps = [];
+  for (const d of deployments) {
+    if (!isPlainObject(d) || !hasExactKeys(d, ['deployment_id', 'team_id', 'criticality', 'windows'])) {
+      return fail('invalid deployment object');
+    }
+    if (!isValidId(d.deployment_id) || depIds.has(d.deployment_id)) {
+      return fail('invalid or duplicate deployment_id');
+    }
+    if (!isValidId(d.team_id) || !teamIds.has(d.team_id)) {
+      return fail('deployment team_id must reference a listed team');
+    }
+    if (!isSafeInt(d.criticality) || d.criticality < 1 || d.criticality > 5) {
+      return fail('criticality must be an integer from 1 to 5');
+    }
+    const w = validateWindows(d.windows);
+    if (!w.ok) return w;
+    depIds.add(d.deployment_id);
+    normDeps.push({
+      deployment_id: d.deployment_id,
+      team_id: d.team_id,
+      criticality: d.criticality,
+      windows: w.value,
+    });
+  }
+
+  return ok({
+    teams: normTeams,
+    deployments: normDeps,
+    feed_token,
+    scanner_token,
+    ops_token,
+  });
+}
+
+const TOKEN_ALLOWED = new Set(['day', 'token', 'role', 'team_id']);
+
+export function validateTokenBody(body) {
+  if (!isPlainObject(body) || !hasOnlyKeys(body, TOKEN_ALLOWED)) {
+    return fail('invalid token request fields');
+  }
+  if (!hasOwn(body, 'day') || !hasOwn(body, 'token')) {
+    return fail('day and token are required');
+  }
+  const hasRole = hasOwn(body, 'role');
+  const hasTeam = hasOwn(body, 'team_id');
+  if (hasRole === hasTeam) {
+    return fail('exactly one of role or team_id is required');
+  }
+  if (!isSafeInt(body.day) || body.day < 0) {
+    return fail('day must be a non-negative integer');
+  }
+  if (!isNonEmptyString(body.token)) {
+    return fail('token must be a non-empty string');
+  }
+  if (hasRole) {
+    if (body.role !== 'feed' && body.role !== 'scanner') {
+      return fail('role must be feed or scanner');
+    }
+    return ok({ role: body.role, token: body.token, day: body.day });
+  }
+  if (!isValidId(body.team_id)) {
+    return fail('invalid team_id');
+  }
+  return ok({ team_id: body.team_id, token: body.token, day: body.day });
+}
+
+export function validateReleaseBody(body) {
+  if (!isPlainObject(body) || !hasExactKeys(body, ['package', 'version', 'day'])) {
+    return fail('invalid release fields');
+  }
+  if (!isValidPackageName(body.package)) {
+    return fail('invalid package name');
+  }
+  if (!isValidVersion(body.version)) {
+    return fail('invalid version');
+  }
+  if (!isSafeInt(body.day) || body.day < 0) {
+    return fail('day must be a non-negative integer');
+  }
+  return ok({ package: body.package, version: body.version, day: body.day });
+}
+
+export function validateAdvisoryBody(body) {
+  if (!isPlainObject(body) || !hasExactKeys(body, ['advisory_id', 'package', 'ranges', 'severity', 'likelihood', 'day'])) {
+    return fail('invalid advisory fields');
+  }
+  if (!isValidId(body.advisory_id)) {
+    return fail('invalid advisory_id');
+  }
+  if (!isValidPackageName(body.package)) {
+    return fail('invalid package name');
+  }
+  const ranges = validateRanges(body.ranges);
+  if (!ranges.ok) return ranges;
+  if (!isSafeInt(body.severity) || body.severity < 0 || body.severity > 100) {
+    return fail('severity must be an integer from 0 to 100');
+  }
+  if (!isSafeInt(body.likelihood) || body.likelihood < 0 || body.likelihood > 1000) {
+    return fail('likelihood must be an integer from 0 to 1000');
+  }
+  if (!isSafeInt(body.day) || body.day < 0) {
+    return fail('day must be a non-negative integer');
+  }
+  return ok({
+    advisory_id: body.advisory_id,
+    package: body.package,
+    ranges: ranges.value,
+    severity: body.severity,
+    likelihood: body.likelihood,
+    day: body.day,
+  });
+}
+
+export function validateExploitedBody(body) {
+  if (!isPlainObject(body) || !hasExactKeys(body, ['day'])) {
+    return fail('invalid exploited body fields');
+  }
+  if (!isSafeInt(body.day) || body.day < 0) {
+    return fail('day must be a non-negative integer');
+  }
+  return ok({ day: body.day });
+}
+
+export function validateScanBody(body) {
+  if (!isPlainObject(body) || !hasExactKeys(body, ['day', 'packages'])) {
+    return fail('invalid scan body fields');
+  }
+  if (!isSafeInt(body.day) || body.day < 0) {
+    return fail('day must be a non-negative integer');
+  }
+  if (!Array.isArray(body.packages)) {
+    return fail('packages must be an array');
+  }
+  const seen = new Set();
+  const packages = [];
+  for (const item of body.packages) {
+    if (!isPlainObject(item) || !hasExactKeys(item, ['package', 'version'])) {
+      return fail('invalid package entry in scan');
+    }
+    if (!isValidPackageName(item.package)) {
+      return fail('invalid package name in scan');
+    }
+    if (seen.has(item.package)) {
+      return fail('duplicate package in scan');
+    }
+    if (!isValidVersion(item.version)) {
+      return fail('invalid package version in scan');
+    }
+    seen.add(item.package);
+    packages.push({ package: item.package, version: item.version });
+  }
+  return ok({ day: body.day, packages });
+}
+
+const CHANGE_ALLOWED = new Set(['day', 'criticality', 'windows']);
+
+export function validateChangeBody(body) {
+  if (!isPlainObject(body) || !hasOnlyKeys(body, CHANGE_ALLOWED)) {
+    return fail('invalid change body fields');
+  }
+  if (!hasOwn(body, 'day')) {
+    return fail('day is required');
+  }
+  const hasCrit = hasOwn(body, 'criticality');
+  const hasWin = hasOwn(body, 'windows');
+  if (!hasCrit && !hasWin) {
+    return fail('at least one of criticality or windows is required');
+  }
+  if (!isSafeInt(body.day) || body.day < 0) {
+    return fail('day must be a non-negative integer');
+  }
+  const out = { day: body.day };
+  if (hasCrit) {
+    if (!isSafeInt(body.criticality) || body.criticality < 1 || body.criticality > 5) {
+      return fail('criticality must be an integer from 1 to 5');
+    }
+    out.criticality = body.criticality;
+  }
+  if (hasWin) {
+    const w = validateWindows(body.windows);
+    if (!w.ok) return w;
+    out.windows = w.value;
+  }
+  return ok(out);
+}
+
+export function validatePlanBody(body) {
+  if (!isPlainObject(body) || !hasExactKeys(body, ['day', 'slots'])) {
+    return fail('invalid plan body fields');
+  }
+  if (!isSafeInt(body.day) || body.day < 0) {
+    return fail('day must be a non-negative integer');
+  }
+  if (!isSafeInt(body.slots) || body.slots < 0 || body.slots > 1000) {
+    return fail('slots must be an integer from 0 to 1000');
+  }
+  return ok({ day: body.day, slots: body.slots });
+}
+
+const EXPOSURES_QUERY_ALLOWED = new Set(['deployment_id', 'limit', 'after']);
+
+export function validateExposuresQuery(searchParams) {
+  const seen = new Set();
+  const raw = {};
+  for (const [k, v] of searchParams.entries()) {
+    if (!EXPOSURES_QUERY_ALLOWED.has(k) || seen.has(k)) {
+      return fail('unknown or duplicate query parameter');
+    }
+    seen.add(k);
+    raw[k] = v;
+  }
+
+  let limit = 100;
+  if (hasOwn(raw, 'limit')) {
+    if (!DIGITS_RE.test(raw.limit)) {
+      return fail('limit must be an integer from 1 to 500');
+    }
+    const n = Number(raw.limit);
+    if (!isSafeInt(n) || n < 1 || n > 500) {
+      return fail('limit must be an integer from 1 to 500');
+    }
+    limit = n;
+  }
+
+  let after = null;
+  if (hasOwn(raw, 'after')) {
+    const parts = raw.after.split('/');
+    if (parts.length !== 2 || !isValidId(parts[0]) || !isValidId(parts[1])) {
+      return fail('after must be <deployment_id>/<advisory_id>');
+    }
+    after = [parts[0], parts[1]];
+  }
+
+  const deploymentId = hasOwn(raw, 'deployment_id') ? raw.deployment_id : null;
+  return ok({ deploymentId, limit, after });
+}
