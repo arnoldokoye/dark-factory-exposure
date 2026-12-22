@@ -10,11 +10,16 @@ export function daysToFix(severity) {
   return severity >= 40 ? 90 : 180;
 }
 
-export const inWindow = (deployment, day) => deployment.windows.includes(day % 7);
+/** Whether a plan may upgrade `deployment` on `day`: in its windows and not frozen. */
+export function isOpen({ freezes }, deployment, day) {
+  if (!deployment.windows.includes(day % 7)) return false;
+  const frozen = freezes?.get(deployment.deployment_id) ?? [];
+  return !frozen.some(({ from, until }) => from <= day && day <= until);
+}
 
 export const byText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
-export const pairKey = (deploymentId, packageName) => `${deploymentId}/${packageName}`;
+export const pairKey = (deploymentId, packageKey) => `${deploymentId} ${packageKey}`;
 
 /** Weight of an open exposure on `day` (spec section 11). */
 export function weightOn(day, criticality, advisory, fixBy) {
@@ -41,6 +46,8 @@ export function withSmallDays(input) {
       ...row, published_day: near(row.published_day), exploited_day: near(row.exploited_day) })),
     exposures: mapped(input.exposures, (open) => mapped(open, (row) => ({
       opened_day: near(row.opened_day), fix_by: near(row.fix_by) }))),
+    freezes: mapped(input.freezes ?? [], (list) => list.map(({ from, until }) => ({
+      from: near(from), until: near(until) }))),
     plans: mapped(input.plans ?? [], (row) => ({ slots: row.slots, day: near(row.day) })),
   };
 }
