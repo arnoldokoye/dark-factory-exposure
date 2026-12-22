@@ -26,7 +26,7 @@ You need Band Desktop, Git, Docker, Python 3.12 or newer, and a login for each h
 4. **Let the seats run commands without asking.** Set runtime approval to approve everything, and give Codex full access so it can reach Docker. Do this on a machine where you accept that risk. Change these settings before you create the room, because an existing room keeps its old ones.
 5. **Make an empty result repository and an empty checks folder.** Give each seat its own Git name through environment variables, so `git log` shows who wrote what.
 6. **Test in a throwaway room.** Ask each seat to reply to a mention, make a commit and run a container. If any seat asks you for permission, fix it now.
-7. **Keep your own notes outside the workspace.** Seats read what they find there.
+7. **Keep your own notes outside the workspace.** Seats can read anything in it.
 8. **Open a fresh room, send one dispatch, and leave.** Name the spec files, the paths, the check command, a time limit per stage and a hard stop.
 
 | Harness | How to keep it clean |
@@ -126,14 +126,13 @@ Nobody stepped in for any of these, and I was asleep during the 5:14 takeover. S
 
 **The first run was stopped from outside.** I sent the first dispatch at 00:27. Codex usage went from 27% to 45% of its five-hour limit in 11 minutes, and it would have run out during the night. My assistant stopped that run at 00:41, before any commit. Before starting again, I moved the coordinator to a smaller model and the Code Author to Gemini. I also revised the mandates: two seats now build in parallel, stalled seats have stand-ins, a reviewer's rejection is binding, and scores are measured on held-out data. The run you are judging started from zero in a new room and a new repository, with the same dispatch.
 
-**I left my operator notes in the shared workspace.** The Delivery Manager read them 14 seconds after the dispatch. They covered logistics: why the first run was stopped, seat settings, usage limits and file locations. They contained no design, code, scores or later-stage requirements. The full text is in [evidence/operator-notes-read-by-delivery-manager.txt](evidence/operator-notes-read-by-delivery-manager.txt). Next time, keep your notes outside the workspace.
-
 **A test room prevented a stalled night.** In a short test before launch, the Gemini coder asked a person for permission to run a command. We changed the setting before the real run.
 
 **The band broke one of its own rules.** The Plan Author committed two stage 3 planner changes before the revised plan was approved. The Delivery Manager noticed at 3:06 AM and had code review cover them.
 
 ## Known gaps
 
+- The Delivery Manager opened two of my operator notes files at the start of the run. They covered logistics and contained no code, app design or later-stage requirements ([full text](evidence/operator-notes-read-by-delivery-manager.txt)).
 - The Code Reviewer, our only GPT seat, tested stage 3 but reached its limit before giving a verdict. It did not review stage 4. The Plan Reviewer, a Gemini seat, approved both.
 - On artificial, very dense dependency sets, stage 3 plans took 0.9 to 1.4 seconds on a cold start. The limit is 1 second. Stages 3 and 4 may also leave slots unused there without proving that nothing fits. The service logs this.
 - Importing the largest stage 4 history took 8.8 of the 10 seconds allowed.
