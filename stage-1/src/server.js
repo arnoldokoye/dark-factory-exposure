@@ -343,7 +343,7 @@ export function createApp({ dbPath, planFn = makePlan } = {}) {
         }
 
         case 'post_plans': {
-          if (state.plannedDays.has(body.day)) {
+          if (state.plans.has(body.day)) {
             status = 409;
             response = errBody('already_planned', 'plan already exists for day');
           } else {
@@ -354,6 +354,7 @@ export function createApp({ dbPath, planFn = makePlan } = {}) {
               releases: state.releases,
               advisories: state.advisories,
               exposures: state.exposures,
+              plans: state.plans,
             });
             status = 201;
             response = {

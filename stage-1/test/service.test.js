@@ -614,3 +614,42 @@ test('50 concurrent identical requests, restart recovery, and export/import fide
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('makePlan receives plans Map(day -> {day, slots}) preserved across restart and export/import', async () => {
+  const { dir, dbPath } = tmpDb();
+  const seen = [];
+  const spyPlan = (input) => {
+    seen.push(new Map(input.plans));
+    return [];
+  };
+  let srv = await startServer(dbPath, spyPlan);
+  try {
+    await srv.req('POST', '/_test/reset', { body: BASE_RESET });
+    assert.equal((await srv.req('POST', '/plans', { token: 'tok-ops', key: 'p0', body: { day: 0, slots: 7 } })).status, 201);
+    assert.equal((await srv.req('POST', '/plans', { token: 'tok-ops', key: 'p1', body: { day: 1, slots: 3 } })).status, 201);
+
+    assert.equal(seen[0].size, 0);
+    assert.deepEqual(seen[1].get(0), { day: 0, slots: 7 });
+
+    const exp = await srv.req('GET', '/_test/export');
+    assert.equal(exp.status, 200);
+
+    // Restart from SQLite log
+    await srv.close();
+    srv = await startServer(dbPath, spyPlan);
+    assert.equal((await srv.req('POST', '/plans', { token: 'tok-ops', key: 'p2', body: { day: 2, slots: 5 } })).status, 201);
+    assert.deepEqual(seen[2].get(0), { day: 0, slots: 7 });
+    assert.deepEqual(seen[2].get(1), { day: 1, slots: 3 });
+
+    // Reset + import earlier export (which had days 0 and 1 only)
+    await srv.req('POST', '/_test/reset', { body: BASE_RESET });
+    assert.equal((await srv.req('POST', '/_test/import', { body: exp.json })).status, 204);
+    assert.equal((await srv.req('POST', '/plans', { token: 'tok-ops', key: 'p2-imp', body: { day: 2, slots: 9 } })).status, 201);
+    assert.equal(seen[3].size, 2);
+    assert.deepEqual(seen[3].get(0), { day: 0, slots: 7 });
+    assert.deepEqual(seen[3].get(1), { day: 1, slots: 3 });
+  } finally {
+    await srv.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

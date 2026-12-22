@@ -42,7 +42,7 @@ export class State {
     this.advisoriesByPackage = new Map();
     this.exposures = new Map();
     this.sortedExposureKeys = new Map();
-    this.plannedDays = new Set();
+    this.plans = new Map();
     this.idempotency = new Map();
   }
 
@@ -400,7 +400,7 @@ export class State {
         if (!v.ok) throw new Error(`invalid plan event: ${v.message}`);
         const b = v.value;
         if (b.day < this.highestDay) throw new Error('stale plan event');
-        if (this.plannedDays.has(b.day)) throw new Error('duplicate plan day');
+        if (this.plans.has(b.day)) throw new Error('duplicate plan day');
         if (!Array.isArray(event.upgrades)) throw new Error('missing plan upgrades');
         for (const u of event.upgrades) {
           if (
@@ -413,7 +413,7 @@ export class State {
             throw new Error('invalid upgrade entry in plan event');
           }
         }
-        this.plannedDays.add(b.day);
+        this.plans.set(b.day, { day: b.day, slots: b.slots });
         if (b.day > this.highestDay) this.highestDay = b.day;
         return;
       }
