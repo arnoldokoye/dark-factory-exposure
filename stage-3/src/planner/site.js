@@ -248,6 +248,43 @@ export class Site {
     return best;
   }
 
+  /** The set of upgrades that moves `pack` to `to` with the largest sum of `gain(pack, position)`,
+   *  as far as `most` steps of search find it: [[pack, position], ...] or null. */
+  richestSet(pack, to, gain, most) {
+    if (this.candidates(pack)[to] !== to) return null;
+    let best = null;
+    let record = -Infinity;
+    let steps = 0;
+    const search = (chosen, total) => {
+      if ((steps += 1) > most) return;
+      const forced = this.forced(chosen);
+      if (!forced) return;
+      if (!forced.size) {
+        if (total > record) { record = total; best = [...chosen]; }
+        return;
+      }
+      let fewest = null;
+      let choices = null;
+      let hope = total;            // no set from here on gains more
+      for (const other of forced) {
+        const open = this.choices(other, chosen, forced, Infinity);
+        if (!open.length) return;
+        hope += open.reduce((top, at) => Math.max(top, gain(other, at)), -Infinity);
+        if (!choices || open.length < choices.length) { fewest = other; choices = open; }
+      }
+      if (hope <= record && best) return;
+      const ordered = this.distinct(fewest, choices.reverse(), (at) => -gain(fewest, at))
+        .sort((a, b) => gain(fewest, b) - gain(fewest, a) || b - a);
+      for (const at of ordered) {
+        chosen.set(fewest, at);
+        search(chosen, total + gain(fewest, at));
+        chosen.delete(fewest);
+      }
+    };
+    search(new Map([[pack, to]]), gain(pack, to));
+    return best;
+  }
+
   /** The packages that must move as well once those in `chosen` do, or null when one cannot. */
   forced(chosen) {
     const forced = new Set();

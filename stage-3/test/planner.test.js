@@ -207,7 +207,7 @@ test('both policies keep rules 3 and 4 and leave their input alone on 1,500 rand
   } finally {
     console.error = quiet;
   }
-  // until best plans sets itself: assert.deepEqual(complaints, [], 'the fallback was never needed');
+  assert.deepEqual(complaints, [], 'the fallback was never needed');
 });
 
 test('the checker sees each broken rule', () => {
