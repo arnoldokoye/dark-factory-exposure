@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { createApp } from '../src/server.js';
 import { DASHBOARD_CSP } from '../src/dashboard.js';
-import { EXPORT_FORMAT, STAGE1_EXPORT_FORMAT, STAGE2_EXPORT_FORMAT, hashCanonical } from '../src/store.js';
+import { EXPORT_FORMAT, STAGE1_EXPORT_FORMAT, STAGE2_EXPORT_FORMAT, STAGE3_EXPORT_FORMAT, hashCanonical } from '../src/store.js';
 import { canonicalJson, sha256Hex } from '../src/validate.js';
 
 function tmpDb() {
@@ -1952,20 +1952,17 @@ test('Stage 3 imports Stage-2/Stage-1 exports, persists as_of_floor across resta
 
     // Reject Stage-3 export with as_of_floor > highestDay without mutating current state
     const badFloorS3Payload = {
-      format: expS3.json.format,
+      format: STAGE3_EXPORT_FORMAT,
       version: expS3.json.version,
       reset: expS3.json.reset,
       as_of_floor: 21,
       log: expS3.json.log,
     };
-    assert.equal(
-      (
-        await srv.req('POST', '/_test/import', {
-          body: { ...badFloorS3Payload, digest: hashCanonical(badFloorS3Payload) },
-        })
-      ).status,
-      422
-    );
+    const refused = await srv.req('POST', '/_test/import', {
+      body: { ...badFloorS3Payload, digest: hashCanonical(badFloorS3Payload) },
+    });
+    assert.equal(refused.status, 422);
+    assert.match(refused.json.error.message, /floors/);
     assert.equal((await srv.req('GET', '/summary?as_of=15', { token: 'tok-ops' })).status, 200);
 
     // Import valid Stage-3 export into clean server -> floor 15 & Stage-2 verbatim reply preserved

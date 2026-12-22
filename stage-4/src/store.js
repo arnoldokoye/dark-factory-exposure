@@ -40,6 +40,27 @@ export function hashCanonical(value) {
   return hash.update(Object.keys(value).length ? '}' : '{}').digest('hex');
 }
 
+/** The digest of a log, kept up to date entry by entry. */
+class LogDigest {
+  constructor() {
+    this.hash = crypto.createHash('sha256').update('[');
+    this.separator = '';
+  }
+
+  add(entry) {
+    this.hash.update(this.separator + canonicalJson(entry));
+    this.separator = ',';
+  }
+
+  value() {
+    return this.hash.copy().update(']').digest('hex');
+  }
+}
+
+/** The digest of a stage-4 export: the log counts through its own digest, so that an export need
+ *  not go through the whole log. */
+const digestOf = (envelope, logDigest) => hashCanonical({ ...envelope, log: logDigest.value() });
+
 function mustParseExact(text) {
   const parsed = parseJsonTextExact(text);
   if (!parsed.ok) throw new Error('corrupt JSON in store');
@@ -71,9 +92,11 @@ export class Store {
     this.stmtClearLog = this.db.prepare('DELETE FROM log');
     this.stmtInsertLog = this.db.prepare('INSERT INTO log (seq, json) VALUES (?, ?)');
     this.stmtAllLog = this.db.prepare('SELECT seq, json FROM log ORDER BY seq ASC');
+    this.stmtLogBytes = this.db.prepare('SELECT CAST(json AS BLOB) AS bytes FROM log ORDER BY seq ASC');
 
     this.resetPayload = null;
     this.state = new State();
+    this.logDigest = new LogDigest();
     this.nextSeq = 1;
   }
 
@@ -98,8 +121,11 @@ export class Store {
     state.asOfFloor = readFloor('as_of_floor');
     state.knownFloor = readFloor('known_floor');   // before the log, which it limits
     let lastSeq = 0;
+    const logDigest = new LogDigest();
     for (const row of this.stmtAllLog.iterate()) {
-      state.applyLogEntry(mustParseExact(row.json));
+      const entry = mustParseExact(row.json);
+      state.applyLogEntry(entry);
+      logDigest.add(entry);
       lastSeq = row.seq;
     }
     if (state.asOfFloor > state.knownFloor || state.knownFloor > state.highestDay) {
@@ -108,6 +134,7 @@ export class Store {
 
     this.resetPayload = reset;
     this.state = state;
+    this.logDigest = logDigest;
     this.nextSeq = lastSeq + 1;
     return state;
   }
@@ -117,6 +144,7 @@ export class Store {
     const seq = this.nextSeq;
     this.stmtInsertLog.run(seq, json);
     this.nextSeq = seq + 1;
+    this.logDigest.add(entry);
     this.state.applyLogEntry(entry);
   }
 
@@ -136,22 +164,27 @@ export class Store {
     }
     this.resetPayload = validatedResetBody;
     this.state = newState;
+    this.logDigest = new LogDigest();
     this.nextSeq = 1;
   }
 
-  exportDocument() {
-    const rows = this.stmtAllLog.all();
-    const log = rows.map((r) => mustParseExact(r.json));
-    const payload = {
+  /** The export as JSON text in bytes. The log's rows hold their JSON already. */
+  exportBytes() {
+    const envelope = {
       format: EXPORT_FORMAT,
       version: EXPORT_VERSION,
       reset: this.resetPayload,
       as_of_floor: this.state.asOfFloor,
       known_floor: this.state.knownFloor,
-      log,
     };
-    const digest = hashCanonical(payload);
-    return { ...payload, digest };
+    const parts = [Buffer.from(`${stringifyJsonExact(envelope).slice(0, -1)},"log":[`)];
+    const comma = Buffer.from(',');
+    for (const { bytes } of this.stmtLogBytes.iterate()) {
+      if (parts.length > 1) parts.push(comma);
+      parts.push(bytes);
+    }
+    parts.push(Buffer.from(`],"digest":"${digestOf(envelope, this.logDigest)}"}`));
+    return Buffer.concat(parts);
   }
 
   importDocument(doc) {
@@ -184,7 +217,9 @@ export class Store {
     }
 
     const { digest: _, ...payload } = doc;
-    const expectedDigest = hashCanonical(payload);
+    const logDigest = new LogDigest();
+    if (stage === 4) for (const entry of doc.log) logDigest.add(entry);
+    const expectedDigest = stage === 4 ? digestOf(payload, logDigest) : hashCanonical(payload);
     if (doc.digest !== expectedDigest) {
       return { ok: false, message: 'export digest mismatch' };
     }
@@ -221,6 +256,7 @@ export class Store {
     newState.knownFloor = knownFloor;
 
     const resetJson = stringifyJsonExact(normReset);
+    if (stage < 4) for (const entry of doc.log) logDigest.add(entry);
     const serialized = doc.log.map((e) => stringifyJsonExact(e));
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -239,6 +275,7 @@ export class Store {
 
     this.resetPayload = normReset;
     this.state = newState;
+    this.logDigest = logDigest;
     this.nextSeq = serialized.length + 1;
     return { ok: true };
   }

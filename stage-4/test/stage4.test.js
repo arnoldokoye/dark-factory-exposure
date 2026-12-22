@@ -328,6 +328,14 @@ test('random histories: every day as known on every day is what a plain reading 
         exploited_open: want.filter((r) => r.exploited).length, risk });
     };
     await check(highest, highest, '');
+    const doc = await s.export();
+    if (round % 3 === 1) {
+      await s.restart();
+      assert.deepEqual(await s.export(), doc, 'the digest is the same after a restart');
+      assert.equal(await s.import({ ...doc, log: doc.log.slice(1) }), 422);
+      assert.equal(await s.import(doc), 204);
+      assert.deepEqual(await s.export(), doc);
+    }
     for (let asOf = 0; asOf <= highest; asOf += 1) {
       await check(asOf, highest, `?as_of=${asOf}`);
       for (let known = asOf; known <= highest; known += 1 + rnd(5)) await check(asOf, known, `?as_of=${asOf}&known=${known}`);

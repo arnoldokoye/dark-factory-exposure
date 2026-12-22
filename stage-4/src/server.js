@@ -41,7 +41,10 @@ function errBody(code, message) {
 }
 
 function sendJson(res, status, obj) {
-  const payload = Buffer.from(stringifyJsonExact(obj), 'utf8');
+  sendJsonBytes(res, status, Buffer.from(stringifyJsonExact(obj), 'utf8'));
+}
+
+function sendJsonBytes(res, status, payload) {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': payload.length,
@@ -617,7 +620,7 @@ export function createApp({ dbPath, planFn = makePlan } = {}) {
     }
 
     if (route.kind === 'test_export') {
-      return sendJson(res, 200, store.exportDocument());
+      return sendJsonBytes(res, 200, store.exportBytes());
     }
 
     if (route.kind === 'test_import') {
