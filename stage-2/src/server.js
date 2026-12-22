@@ -1,8 +1,10 @@
+import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { Store } from './store.js';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { DASHBOARD_CSP, DASHBOARD_HTML } from './dashboard.js';
 import { makePlan } from './planner/index.js';
+import { Store } from './store.js';
 import {
   canonicalJson,
   compareStrings,
@@ -16,15 +18,19 @@ import {
   validateChangeBody,
   validateExploitedBody,
   validateExposuresQuery,
+  validateFreezeBody,
   validatePlanBody,
   validateReleaseBody,
   validateResetBody,
   validateScanBody,
   validateTokenBody,
+  validateYankBody,
 } from './validate.js';
+import { packageKey } from './versions.js';
 
 const MAX_NORMAL_BODY = 16 * 1024 * 1024;
 const MAX_BULK_BODY = 256 * 1024 * 1024;
+const DASHBOARD_BUF = Buffer.from(DASHBOARD_HTML, 'utf8');
 
 function errBody(code, message) {
   return { error: { code, message } };
@@ -37,6 +43,17 @@ function sendJson(res, status, obj) {
     'Content-Length': payload.length,
   });
   res.end(payload);
+}
+
+function sendDashboard(res) {
+  res.writeHead(200, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Content-Length': DASHBOARD_BUF.length,
+    'Content-Security-Policy': DASHBOARD_CSP,
+    'X-Content-Type-Options': 'nosniff',
+    'Cache-Control': 'no-store',
+  });
+  res.end(DASHBOARD_BUF);
 }
 
 function sendNoContent(res) {
@@ -96,6 +113,9 @@ function matchRoute(method, rawPath) {
   if (rawPath === '/health') {
     return method === 'GET' ? { kind: 'health', idempPath: rawPath } : { kind: 'method_not_allowed' };
   }
+  if (rawPath === '/dashboard') {
+    return method === 'GET' ? { kind: 'dashboard', idempPath: rawPath } : { kind: 'method_not_allowed' };
+  }
   if (rawPath === '/_test/reset') {
     return method === 'POST' ? { kind: 'test_reset', idempPath: rawPath } : { kind: 'method_not_allowed' };
   }
@@ -110,6 +130,12 @@ function matchRoute(method, rawPath) {
   }
   if (rawPath === '/releases') {
     return method === 'POST' ? { kind: 'post_releases', idempPath: rawPath } : { kind: 'method_not_allowed' };
+  }
+  if (rawPath === '/yanks') {
+    return method === 'POST' ? { kind: 'post_yanks', idempPath: rawPath } : { kind: 'method_not_allowed' };
+  }
+  if (rawPath === '/freezes') {
+    return method === 'POST' ? { kind: 'post_freezes', idempPath: rawPath } : { kind: 'method_not_allowed' };
   }
   if (rawPath === '/advisories') {
     return method === 'POST' ? { kind: 'post_advisories', idempPath: rawPath } : { kind: 'method_not_allowed' };
@@ -162,6 +188,8 @@ function matchRoute(method, rawPath) {
 const ROUTE_ROLES = {
   post_tokens: new Set(['ops']),
   post_releases: new Set(['feed']),
+  post_yanks: new Set(['feed']),
+  post_freezes: new Set(['ops', 'team']),
   post_advisories: new Set(['feed']),
   post_exploited: new Set(['feed']),
   get_advisory: new Set(['ops']),
@@ -197,6 +225,8 @@ export function createApp({ dbPath, planFn = makePlan } = {}) {
     switch (route.kind) {
       case 'post_tokens': valRes = validateTokenBody(parsed.value); break;
       case 'post_releases': valRes = validateReleaseBody(parsed.value); break;
+      case 'post_yanks': valRes = validateYankBody(parsed.value); break;
+      case 'post_freezes': valRes = validateFreezeBody(parsed.value); break;
       case 'post_advisories': valRes = validateAdvisoryBody(parsed.value); break;
       case 'post_exploited': valRes = validateExploitedBody(parsed.value); break;
       case 'post_scans': valRes = validateScanBody(parsed.value); break;
@@ -252,16 +282,63 @@ export function createApp({ dbPath, planFn = makePlan } = {}) {
         }
 
         case 'post_releases': {
-          const set = state.releaseSets.get(body.package);
-          if (set && set.has(body.version)) {
+          if (state.getReleasedVersion(body.ecosystem, body.package, body.version) !== null) {
             status = 409;
             response = errBody('already_released', 'release already exists');
           } else {
             status = 201;
             response = {
-              release: { package: body.package, version: body.version, day: body.day },
+              release: {
+                ecosystem: body.ecosystem,
+                package: body.package,
+                version: body.version,
+                day: body.day,
+              },
             };
             event = { type: 'release', body };
+          }
+          break;
+        }
+
+        case 'post_yanks': {
+          const released = state.getReleasedVersion(body.ecosystem, body.package, body.version);
+          if (released === null) {
+            status = 409;
+            response = errBody('unknown_release', 'package version has not been released');
+          } else if (state.isYanked(body.ecosystem, body.package, body.version)) {
+            status = 409;
+            response = errBody('already_yanked', 'release is already yanked');
+          } else {
+            status = 200;
+            response = {
+              yank: {
+                ecosystem: body.ecosystem,
+                package: body.package,
+                version: released,
+                day: body.day,
+              },
+            };
+            event = { type: 'yank', body };
+          }
+          break;
+        }
+
+        case 'post_freezes': {
+          const dep = state.deployments.get(body.deployment_id);
+          if (!dep || (caller.role === 'team' && dep.team_id !== caller.teamId)) {
+            status = 404;
+            response = errBody('not_found', 'deployment not found');
+          } else {
+            status = 201;
+            response = {
+              freeze: {
+                deployment_id: body.deployment_id,
+                from: body.from,
+                until: body.until,
+                day: body.day,
+              },
+            };
+            event = { type: 'freeze', body };
           }
           break;
         }
@@ -275,6 +352,7 @@ export function createApp({ dbPath, planFn = makePlan } = {}) {
             response = {
               advisory: {
                 advisory_id: body.advisory_id,
+                ecosystem: body.ecosystem,
                 package: body.package,
                 ranges: body.ranges.map((r) => ({ introduced: r.introduced, fixed: r.fixed })),
                 severity: body.severity,
@@ -306,8 +384,7 @@ export function createApp({ dbPath, planFn = makePlan } = {}) {
         case 'post_scans': {
           let missing = false;
           for (const item of body.packages) {
-            const set = state.releaseSets.get(item.package);
-            if (!set || !set.has(item.version)) {
+            if (state.getReleasedVersion(item.ecosystem, item.package, item.version) === null) {
               missing = true;
               break;
             }
@@ -317,7 +394,9 @@ export function createApp({ dbPath, planFn = makePlan } = {}) {
             response = errBody('unknown_release', 'package version has not been released');
           } else {
             const dep = state.deployments.get(route.id);
-            const sortedPkgs = [...body.packages].sort((a, b) => compareStrings(a.package, b.package));
+            const sortedPkgs = [...body.packages].sort((a, b) =>
+              compareStrings(packageKey(a.ecosystem, a.package), packageKey(b.ecosystem, b.package))
+            );
             status = 200;
             response = {
               deployment: {
@@ -414,6 +493,9 @@ export function createApp({ dbPath, planFn = makePlan } = {}) {
 
     if (route.kind === 'health') {
       return sendJson(res, 200, { status: 'ok' });
+    }
+    if (route.kind === 'dashboard') {
+      return sendDashboard(res);
     }
     if (route.kind === 'not_found') {
       return sendJson(res, 404, errBody('not_found', 'not found'));
@@ -545,8 +627,16 @@ export function createApp({ dbPath, planFn = makePlan } = {}) {
   };
 }
 
-const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
-if (isMain) {
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(process.argv[1]);
+  } catch {
+    return import.meta.url === pathToFileURL(process.argv[1]).href;
+  }
+}
+
+if (isMainModule()) {
   const port = Number(process.env.PORT || 8080);
   const { server } = createApp();
   server.listen(port, '0.0.0.0', () => {

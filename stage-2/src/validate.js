@@ -1,8 +1,14 @@
 import crypto from 'node:crypto';
-import { parseVersion, compareVersions } from './versions.js';
+import {
+  ECOSYSTEMS,
+  compareVersions,
+  packageKey,
+  parseVersion,
+} from './versions.js';
 
 export const ID_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
 export const PKG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+export const ECOSYSTEM_SET = new Set(ECOSYSTEMS);
 const DIGITS_RE = /^[0-9]+$/;
 const PLAIN_INT_RE = /^-?(0|[1-9][0-9]*)$/;
 const UTF8_STRICT = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
@@ -41,8 +47,12 @@ export function isValidPackageName(v) {
   return typeof v === 'string' && PKG_RE.test(v);
 }
 
-export function isValidVersion(v) {
-  return typeof v === 'string' && parseVersion(v) !== null;
+export function isValidEcosystem(v) {
+  return typeof v === 'string' && ECOSYSTEM_SET.has(v);
+}
+
+export function isValidVersion(ecosystem, v) {
+  return isValidEcosystem(ecosystem) && typeof v === 'string' && parseVersion(ecosystem, v) !== null;
 }
 
 export function hasOwn(obj, key) {
@@ -77,7 +87,6 @@ export function parseJsonTextExact(text) {
         if (PLAIN_INT_RE.test(ctx.source)) {
           return BigInt(ctx.source);
         }
-        // Any fractional or exponent JSON number is not an exact integer
         return Number.NaN;
       }
       return v;
@@ -142,6 +151,12 @@ function ok(value) {
   return { ok: true, value };
 }
 
+function parseOptionalEcosystem(obj) {
+  if (!hasOwn(obj, 'ecosystem')) return ok('plain');
+  if (!isValidEcosystem(obj.ecosystem)) return fail('invalid ecosystem');
+  return ok(obj.ecosystem);
+}
+
 export function extractBearerToken(rawHeaders) {
   let found = null;
   let count = 0;
@@ -201,7 +216,7 @@ export function validateWindows(windows) {
   return ok(out);
 }
 
-export function validateRanges(ranges) {
+export function validateRanges(ecosystem, ranges) {
   if (!Array.isArray(ranges) || ranges.length < 1 || ranges.length > 10) {
     return fail('ranges must contain 1 to 10 items');
   }
@@ -211,13 +226,13 @@ export function validateRanges(ranges) {
       return fail('each range must have introduced and fixed fields');
     }
     const { introduced, fixed } = r;
-    if (introduced !== null && !isValidVersion(introduced)) {
+    if (introduced !== null && !isValidVersion(ecosystem, introduced)) {
       return fail('invalid range introduced version');
     }
-    if (fixed !== null && !isValidVersion(fixed)) {
+    if (fixed !== null && !isValidVersion(ecosystem, fixed)) {
       return fail('invalid range fixed version');
     }
-    if (introduced !== null && fixed !== null && compareVersions(introduced, fixed) >= 0) {
+    if (introduced !== null && fixed !== null && compareVersions(ecosystem, introduced, fixed) >= 0) {
       return fail('range introduced must be older than fixed');
     }
     out.push({ introduced, fixed });
@@ -328,34 +343,92 @@ export function validateTokenBody(body) {
   return ok({ team_id: body.team_id, token: body.token, day });
 }
 
+const RELEASE_ALLOWED = new Set(['ecosystem', 'package', 'version', 'day']);
+
 export function validateReleaseBody(body) {
-  if (!isPlainObject(body) || !hasExactKeys(body, ['package', 'version', 'day'])) {
+  if (!isPlainObject(body) || !hasOnlyKeys(body, RELEASE_ALLOWED)) {
     return fail('invalid release fields');
   }
+  if (!hasOwn(body, 'package') || !hasOwn(body, 'version') || !hasOwn(body, 'day')) {
+    return fail('package, version, and day are required');
+  }
+  const eco = parseOptionalEcosystem(body);
+  if (!eco.ok) return eco;
   if (!isValidPackageName(body.package)) {
     return fail('invalid package name');
   }
-  if (!isValidVersion(body.version)) {
-    return fail('invalid version');
+  if (!isValidVersion(eco.value, body.version)) {
+    return fail('invalid version for ecosystem');
   }
   const day = toNonNegDay(body.day);
   if (day === null) {
     return fail('day must be a non-negative integer');
   }
-  return ok({ package: body.package, version: body.version, day });
+  return ok({ ecosystem: eco.value, package: body.package, version: body.version, day });
 }
 
+export function validateYankBody(body) {
+  if (!isPlainObject(body) || !hasOnlyKeys(body, RELEASE_ALLOWED)) {
+    return fail('invalid yank fields');
+  }
+  if (!hasOwn(body, 'package') || !hasOwn(body, 'version') || !hasOwn(body, 'day')) {
+    return fail('package, version, and day are required');
+  }
+  const eco = parseOptionalEcosystem(body);
+  if (!eco.ok) return eco;
+  if (!isValidPackageName(body.package)) {
+    return fail('invalid package name');
+  }
+  if (!isValidVersion(eco.value, body.version)) {
+    return fail('invalid version for ecosystem');
+  }
+  const day = toNonNegDay(body.day);
+  if (day === null) {
+    return fail('day must be a non-negative integer');
+  }
+  return ok({ ecosystem: eco.value, package: body.package, version: body.version, day });
+}
+
+export function validateFreezeBody(body) {
+  if (!isPlainObject(body) || !hasExactKeys(body, ['deployment_id', 'from', 'until', 'day'])) {
+    return fail('invalid freeze fields');
+  }
+  if (!isValidId(body.deployment_id)) {
+    return fail('invalid deployment_id');
+  }
+  const day = toNonNegDay(body.day);
+  if (day === null) {
+    return fail('day must be a non-negative integer');
+  }
+  const from = toNonNegDay(body.from);
+  if (from === null || from < day) {
+    return fail('from must be a day at least day');
+  }
+  const until = toNonNegDay(body.until);
+  if (until === null || until < from) {
+    return fail('until must be a day at least from');
+  }
+  return ok({ deployment_id: body.deployment_id, from, until, day });
+}
+
+const ADVISORY_ALLOWED = new Set(['advisory_id', 'ecosystem', 'package', 'ranges', 'severity', 'likelihood', 'day']);
+
 export function validateAdvisoryBody(body) {
-  if (!isPlainObject(body) || !hasExactKeys(body, ['advisory_id', 'package', 'ranges', 'severity', 'likelihood', 'day'])) {
+  if (!isPlainObject(body) || !hasOnlyKeys(body, ADVISORY_ALLOWED)) {
     return fail('invalid advisory fields');
   }
+  for (const k of ['advisory_id', 'package', 'ranges', 'severity', 'likelihood', 'day']) {
+    if (!hasOwn(body, k)) return fail(`missing advisory field ${k}`);
+  }
+  const eco = parseOptionalEcosystem(body);
+  if (!eco.ok) return eco;
   if (!isValidId(body.advisory_id)) {
     return fail('invalid advisory_id');
   }
   if (!isValidPackageName(body.package)) {
     return fail('invalid package name');
   }
-  const ranges = validateRanges(body.ranges);
+  const ranges = validateRanges(eco.value, body.ranges);
   if (!ranges.ok) return ranges;
   const severity = toBoundedInt(body.severity, 0, 100);
   if (severity === null) {
@@ -371,6 +444,7 @@ export function validateAdvisoryBody(body) {
   }
   return ok({
     advisory_id: body.advisory_id,
+    ecosystem: eco.value,
     package: body.package,
     ranges: ranges.value,
     severity,
@@ -390,6 +464,8 @@ export function validateExploitedBody(body) {
   return ok({ day });
 }
 
+const SCAN_ITEM_ALLOWED = new Set(['ecosystem', 'package', 'version']);
+
 export function validateScanBody(body) {
   if (!isPlainObject(body) || !hasExactKeys(body, ['day', 'packages'])) {
     return fail('invalid scan body fields');
@@ -404,20 +480,26 @@ export function validateScanBody(body) {
   const seen = new Set();
   const packages = [];
   for (const item of body.packages) {
-    if (!isPlainObject(item) || !hasExactKeys(item, ['package', 'version'])) {
+    if (!isPlainObject(item) || !hasOnlyKeys(item, SCAN_ITEM_ALLOWED)) {
       return fail('invalid package entry in scan');
     }
+    if (!hasOwn(item, 'package') || !hasOwn(item, 'version')) {
+      return fail('scan package entry requires package and version');
+    }
+    const eco = parseOptionalEcosystem(item);
+    if (!eco.ok) return eco;
     if (!isValidPackageName(item.package)) {
       return fail('invalid package name in scan');
     }
-    if (seen.has(item.package)) {
+    const pk = packageKey(eco.value, item.package);
+    if (seen.has(pk)) {
       return fail('duplicate package in scan');
     }
-    if (!isValidVersion(item.version)) {
+    if (!isValidVersion(eco.value, item.version)) {
       return fail('invalid package version in scan');
     }
-    seen.add(item.package);
-    packages.push({ package: item.package, version: item.version });
+    seen.add(pk);
+    packages.push({ ecosystem: eco.value, package: item.package, version: item.version });
   }
   return ok({ day, packages });
 }
@@ -471,7 +553,7 @@ export function validatePlanBody(body) {
   return ok({ day, slots });
 }
 
-const EXPOSURES_QUERY_ALLOWED = new Set(['deployment_id', 'limit', 'after']);
+const EXPOSURES_QUERY_ALLOWED = new Set(['deployment_id', 'limit', 'after', 'ecosystem']);
 
 export function validateExposuresQuery(searchParams) {
   const seen = new Set();
@@ -505,6 +587,14 @@ export function validateExposuresQuery(searchParams) {
     after = [parts[0], parts[1]];
   }
 
+  let ecosystem = null;
+  if (hasOwn(raw, 'ecosystem')) {
+    if (!isValidEcosystem(raw.ecosystem)) {
+      return fail('invalid ecosystem filter');
+    }
+    ecosystem = raw.ecosystem;
+  }
+
   const deploymentId = hasOwn(raw, 'deployment_id') ? raw.deployment_id : null;
-  return ok({ deploymentId, limit, after });
+  return ok({ deploymentId, limit, after, ecosystem });
 }

@@ -13,10 +13,12 @@ import {
   validateAdvisoryBody,
   validateChangeBody,
   validateExposuresQuery,
+  validateFreezeBody,
   validatePlanBody,
   validateReleaseBody,
   validateScanBody,
   validateTokenBody,
+  validateYankBody,
 } from '../src/validate.js';
 import { slaDays } from '../src/state.js';
 import { createApp } from '../src/server.js';
@@ -188,3 +190,83 @@ test('HTTP layer rejects duplicate raw Idempotency-Key headers with 422', async 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Stage 2 validation: ecosystems, equivalent range bounds, yanks, freezes, and ecosystem filter', () => {
+  // Default ecosystem plain; explicit valid accepted; null/unknown rejected
+  const rDefault = validateReleaseBody({ package: 'libz', version: '1.0.0', day: 0 });
+  assert.equal(rDefault.ok, true);
+  assert.equal(rDefault.value.ecosystem, 'plain');
+  assert.equal(validateReleaseBody({ ecosystem: null, package: 'libz', version: '1.0.0', day: 0 }).ok, false);
+  assert.equal(validateReleaseBody({ ecosystem: 'npm', package: 'libz', version: '1.0.0', day: 0 }).ok, false);
+
+  // Ecosystem-specific version rules
+  assert.equal(validateReleaseBody({ ecosystem: 'wren', package: 'libz', version: '1.0.0-alpha.1+build.01', day: 0 }).ok, true);
+  assert.equal(validateReleaseBody({ ecosystem: 'wren', package: 'libz', version: '1.0.0-01', day: 0 }).ok, false);
+  assert.equal(validateReleaseBody({ ecosystem: 'heron', package: 'libz', version: '1!2.0a1', day: 0 }).ok, true);
+  assert.equal(validateReleaseBody({ ecosystem: 'heron', package: 'libz', version: '1.0a1.post1', day: 0 }).ok, false);
+  assert.equal(validateReleaseBody({ ecosystem: 'crane', package: 'libz', version: '0:1.0~rc1+deb1', day: 0 }).ok, true);
+  assert.equal(validateReleaseBody({ ecosystem: 'crane', package: 'libz', version: '1-2-3', day: 0 }).ok, false);
+
+  // Equivalent versions in range introduced == fixed rejected
+  assert.equal(validateAdvisoryBody({
+    advisory_id: 'A-eq-heron',
+    ecosystem: 'heron',
+    package: 'libz',
+    ranges: [{ introduced: '0!2.0.0', fixed: '2' }],
+    severity: 50,
+    likelihood: 100,
+    day: 0,
+  }).ok, false);
+  assert.equal(validateAdvisoryBody({
+    advisory_id: 'A-eq-crane',
+    ecosystem: 'crane',
+    package: 'libz',
+    ranges: [{ introduced: '1.0', fixed: '1.0-0' }],
+    severity: 50,
+    likelihood: 100,
+    day: 0,
+  }).ok, false);
+  assert.equal(validateAdvisoryBody({
+    advisory_id: 'A-ok-crane',
+    ecosystem: 'crane',
+    package: 'libz',
+    ranges: [{ introduced: '1.0~rc1', fixed: '1.0' }],
+    severity: 50,
+    likelihood: 100,
+    day: 0,
+  }).ok, true);
+
+  // Scan allows same package name in different ecosystems, rejects same (ecosystem, package)
+  assert.equal(validateScanBody({
+    day: 0,
+    packages: [
+      { ecosystem: 'plain', package: 'libz', version: '1.0.0' },
+      { ecosystem: 'heron', package: 'libz', version: '1.0' },
+    ],
+  }).ok, true);
+  assert.equal(validateScanBody({
+    day: 0,
+    packages: [
+      { package: 'libz', version: '1.0.0' },
+      { ecosystem: 'plain', package: 'libz', version: '2.0.0' },
+    ],
+  }).ok, false);
+
+  // Yanks
+  assert.equal(validateYankBody({ package: 'libz', version: '1.0.0', day: 1 }).ok, true);
+  assert.equal(validateYankBody({ ecosystem: 'wren', package: 'libz', version: '1.0.0+b1', day: 1 }).ok, true);
+  assert.equal(validateYankBody({ ecosystem: 'unknown', package: 'libz', version: '1.0.0', day: 1 }).ok, false);
+
+  // Freezes: day <= from <= until, huge BigInt allowed
+  assert.equal(validateFreezeBody({ deployment_id: 'd1', from: 5n, until: 5n, day: 5n }).ok, true);
+  assert.equal(validateFreezeBody({ deployment_id: 'd1', from: 0n, until: 10n ** 40n, day: 0n }).ok, true);
+  assert.equal(validateFreezeBody({ deployment_id: 'd1', from: 4n, until: 6n, day: 5n }).ok, false);
+  assert.equal(validateFreezeBody({ deployment_id: 'd1', from: 6n, until: 5n, day: 5n }).ok, false);
+
+  // Exposures query ecosystem parameter
+  assert.equal(validateExposuresQuery(new URLSearchParams('ecosystem=heron')).ok, true);
+  assert.equal(validateExposuresQuery(new URLSearchParams('ecosystem=')).ok, false);
+  assert.equal(validateExposuresQuery(new URLSearchParams('ecosystem=pip')).ok, false);
+  assert.equal(validateExposuresQuery(new URLSearchParams('ecosystem=plain&ecosystem=wren')).ok, false);
+});
+

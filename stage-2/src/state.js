@@ -1,17 +1,25 @@
-import { inside } from './versions.js';
+import {
+  inside,
+  packageKey,
+  splitPackageKey,
+  versionKey,
+} from './versions.js';
 import {
   compareStrings,
   hasOwn,
   isNonEmptyString,
   isPlainObject,
+  isValidEcosystem,
   toBoundedInt,
   validateAdvisoryBody,
   validateChangeBody,
   validateExploitedBody,
+  validateFreezeBody,
   validatePlanBody,
   validateReleaseBody,
   validateScanBody,
   validateTokenBody,
+  validateYankBody,
 } from './validate.js';
 
 const SAFE_PLAN_DAY_MAX = 9_000_000_000_000_000n;
@@ -19,6 +27,7 @@ const BIG_BASE = 7_000_000; // exact multiple of 7
 const BIG_PAST = 700_000;   // exact multiple of 7
 const BIG_FUTURE = 5_600_000; // exact multiple of 7
 const BIG_WINDOW = 5_000_000n;
+const BIG_WINDOW_NUM = 5_000_000;
 
 export function slaDays(severity) {
   if (severity >= 90) return 7n;
@@ -45,6 +54,19 @@ function mapBigDay(x, refDay, baseDay) {
   return baseDay + BIG_FUTURE + wd;
 }
 
+/**
+ * Monotonically project an arbitrary BigInt day relative to refDay into safe Number space.
+ * Preserves exact offsets within [-BIG_WINDOW, +BIG_WINDOW] and exact containment for any
+ * freeze interval [from, until] evaluated at days near refDay, regardless of magnitude.
+ */
+function clampDayAround(x, refDay, baseDay) {
+  const diff = x - refDay;
+  if (diff >= -BIG_WINDOW && diff <= BIG_WINDOW) {
+    return baseDay + Number(diff);
+  }
+  return diff < 0n ? baseDay - BIG_WINDOW_NUM - 1 : baseDay + BIG_WINDOW_NUM + 1;
+}
+
 export class State {
   constructor() {
     this.highestDay = 0n;
@@ -54,10 +76,13 @@ export class State {
     this.activeTokens = new Map();
     this.callerToken = new Map();
     this.seenTokens = new Set();
-    this.releases = new Map();
-    this.releaseSets = new Map();
+    this.releases = new Map();        // Map(packageKey -> [releasedVersionText, ...])
+    this.releaseVersions = new Map(); // Map(packageKey -> Map(versionKey -> releasedVersionText))
+    this.yanked = new Map();          // Map(packageKey -> [releasedVersionText, ...])
+    this.yankedKeys = new Map();      // Map(packageKey -> Set(versionKey))
+    this.freezes = new Map();         // Map(deployment_id -> [{ from: BigInt, until: BigInt }, ...])
     this.advisories = new Map();
-    this.advisoriesByPackage = new Map();
+    this.advisoriesByPackage = new Map(); // Map(packageKey -> [adv, ...])
     this.exposures = new Map();
     this.sortedExposureKeys = new Map();
     this.plans = new Map();
@@ -84,7 +109,7 @@ export class State {
         team_id: d.team_id,
         criticality: d.criticality,
         windows: [...d.windows],
-        packages: new Map(),
+        packages: new Map(), // Map(packageKey -> versionText as scanned)
         last_scan_day: null,
       });
       depIds.push(d.deployment_id);
@@ -123,12 +148,32 @@ export class State {
     m.set(key, { path, bodyHash, status, response });
   }
 
+  getReleasedVersion(ecosystem, pkg, version) {
+    const pk = packageKey(ecosystem, pkg);
+    const verMap = this.releaseVersions.get(pk);
+    if (!verMap) return null;
+    const vk = versionKey(ecosystem, version);
+    const released = verMap.get(vk);
+    return released !== undefined ? released : null;
+  }
+
+  isYanked(ecosystem, pkg, version) {
+    const pk = packageKey(ecosystem, pkg);
+    const set = this.yankedKeys.get(pk);
+    if (!set) return false;
+    return set.has(versionKey(ecosystem, version));
+  }
+
   formatDeployment(d) {
-    const pkgNames = Array.from(d.packages.keys()).sort(compareStrings);
-    const packages = pkgNames.map((pkg) => ({
-      package: pkg,
-      version: d.packages.get(pkg),
-    }));
+    const pkgKeys = Array.from(d.packages.keys()).sort(compareStrings);
+    const packages = pkgKeys.map((pk) => {
+      const { ecosystem, package: pkg } = splitPackageKey(pk);
+      return {
+        ecosystem,
+        package: pkg,
+        version: d.packages.get(pk),
+      };
+    });
     return {
       deployment_id: d.deployment_id,
       team_id: d.team_id,
@@ -142,6 +187,7 @@ export class State {
   formatAdvisory(adv) {
     return {
       advisory_id: adv.advisory_id,
+      ecosystem: adv.ecosystem,
       package: adv.package,
       ranges: adv.ranges.map((r) => ({ introduced: r.introduced, fixed: r.fixed })),
       severity: adv.severity,
@@ -162,7 +208,7 @@ export class State {
     return keys;
   }
 
-  getExposures({ caller, deploymentId, limit, after }) {
+  getExposures({ caller, deploymentId, limit, after, ecosystem = null }) {
     const depList = deploymentId !== null ? [deploymentId] : this.sortedDeploymentIds;
     const out = [];
     const day = this.highestDay;
@@ -183,14 +229,16 @@ export class State {
 
       for (const advId of advIds) {
         if (sameDep && advId <= afterAdv) continue;
+        const exp = expMap.get(advId);
+        if (ecosystem !== null && exp.ecosystem !== ecosystem) continue;
         if (out.length === limit) {
           return { exposures: out, has_more: true };
         }
-        const exp = expMap.get(advId);
         const adv = this.advisories.get(advId);
         out.push({
           deployment_id: exp.deployment_id,
           advisory_id: exp.advisory_id,
+          ecosystem: exp.ecosystem,
           package: exp.package,
           version: exp.version,
           opened_day: exp.opened_day,
@@ -236,7 +284,8 @@ export class State {
 
   /**
    * Project exact BigInt days into safe Number space for the pure planner,
-   * preserving exact day mod 7, exact relative day offsets, and latest plans per weekday.
+   * preserving exact day mod 7, exact relative day offsets, freeze containment
+   * (even when day is small and freeze bounds are huge), and latest plans per weekday.
    */
   buildPlannerInput(day, slots) {
     const direct = day <= SAFE_PLAN_DAY_MAX;
@@ -247,6 +296,7 @@ export class State {
     for (const [id, adv] of this.advisories) {
       advisories.set(id, {
         advisory_id: adv.advisory_id,
+        ecosystem: adv.ecosystem,
         package: adv.package,
         ranges: adv.ranges,
         severity: adv.severity,
@@ -266,6 +316,17 @@ export class State {
         });
       }
       exposures.set(depId, mapped);
+    }
+
+    const freezes = new Map();
+    for (const [depId, list] of this.freezes) {
+      freezes.set(
+        depId,
+        list.map((f) => ({
+          from: clampDayAround(f.from, day, planDay),
+          until: clampDayAround(f.until, day, planDay),
+        }))
+      );
     }
 
     const plans = new Map();
@@ -296,13 +357,15 @@ export class State {
       slots,
       deployments: this.deployments,
       releases: this.releases,
+      yanked: this.yanked,
+      freezes,
       advisories,
       exposures,
       plans,
     };
   }
 
-  applyEvent(event) {
+  applyEvent(event, { allowStage2 = true } = {}) {
     if (!isPlainObject(event) || typeof event.type !== 'string') {
       throw new Error('invalid event object');
     }
@@ -328,16 +391,63 @@ export class State {
         const v = validateReleaseBody(event.body);
         if (!v.ok) throw new Error(`invalid release event: ${v.message}`);
         const b = v.value;
-        if (b.day < this.highestDay) throw new Error('stale release event');
-        let set = this.releaseSets.get(b.package);
-        if (!set) {
-          set = new Set();
-          this.releaseSets.set(b.package, set);
-          this.releases.set(b.package, []);
+        if (!allowStage2 && hasOwn(event.body, 'ecosystem')) {
+          throw new Error('stage-2 field in stage-1 export');
         }
-        if (set.has(b.version)) throw new Error('duplicate release in event');
-        set.add(b.version);
-        this.releases.get(b.package).push(b.version);
+        if (b.day < this.highestDay) throw new Error('stale release event');
+        const pk = packageKey(b.ecosystem, b.package);
+        const vk = versionKey(b.ecosystem, b.version);
+        let verMap = this.releaseVersions.get(pk);
+        if (!verMap) {
+          verMap = new Map();
+          this.releaseVersions.set(pk, verMap);
+          this.releases.set(pk, []);
+        }
+        if (verMap.has(vk)) throw new Error('duplicate release in event');
+        verMap.set(vk, b.version);
+        this.releases.get(pk).push(b.version);
+        if (b.day > this.highestDay) this.highestDay = b.day;
+        return;
+      }
+
+      case 'yank': {
+        if (!allowStage2) throw new Error('yank event not allowed in stage-1 export');
+        const v = validateYankBody(event.body);
+        if (!v.ok) throw new Error(`invalid yank event: ${v.message}`);
+        const b = v.value;
+        if (b.day < this.highestDay) throw new Error('stale yank event');
+        const released = this.getReleasedVersion(b.ecosystem, b.package, b.version);
+        if (released === null) throw new Error('unknown release in yank event');
+        const pk = packageKey(b.ecosystem, b.package);
+        const vk = versionKey(b.ecosystem, b.version);
+        let yankSet = this.yankedKeys.get(pk);
+        if (!yankSet) {
+          yankSet = new Set();
+          this.yankedKeys.set(pk, yankSet);
+          this.yanked.set(pk, []);
+        }
+        if (yankSet.has(vk)) throw new Error('duplicate yank in event');
+        yankSet.add(vk);
+        this.yanked.get(pk).push(released);
+        if (b.day > this.highestDay) this.highestDay = b.day;
+        return;
+      }
+
+      case 'freeze': {
+        if (!allowStage2) throw new Error('freeze event not allowed in stage-1 export');
+        const v = validateFreezeBody(event.body);
+        if (!v.ok) throw new Error(`invalid freeze event: ${v.message}`);
+        const b = v.value;
+        if (b.day < this.highestDay) throw new Error('stale freeze event');
+        if (!this.deployments.has(b.deployment_id)) {
+          throw new Error('unknown deployment in freeze event');
+        }
+        let list = this.freezes.get(b.deployment_id);
+        if (!list) {
+          list = [];
+          this.freezes.set(b.deployment_id, list);
+        }
+        list.push({ from: b.from, until: b.until });
         if (b.day > this.highestDay) this.highestDay = b.day;
         return;
       }
@@ -346,10 +456,14 @@ export class State {
         const v = validateAdvisoryBody(event.body);
         if (!v.ok) throw new Error(`invalid advisory event: ${v.message}`);
         const b = v.value;
+        if (!allowStage2 && hasOwn(event.body, 'ecosystem')) {
+          throw new Error('stage-2 field in stage-1 export');
+        }
         if (b.day < this.highestDay) throw new Error('stale advisory event');
         if (this.advisories.has(b.advisory_id)) throw new Error('duplicate advisory in event');
         const adv = {
           advisory_id: b.advisory_id,
+          ecosystem: b.ecosystem,
           package: b.package,
           ranges: b.ranges.map((r) => ({ introduced: r.introduced, fixed: r.fixed })),
           severity: b.severity,
@@ -358,17 +472,18 @@ export class State {
           exploited_day: null,
         };
         this.advisories.set(adv.advisory_id, adv);
-        let list = this.advisoriesByPackage.get(adv.package);
+        const pk = packageKey(adv.ecosystem, adv.package);
+        let list = this.advisoriesByPackage.get(pk);
         if (!list) {
           list = [];
-          this.advisoriesByPackage.set(adv.package, list);
+          this.advisoriesByPackage.set(pk, list);
         }
         list.push(adv);
 
         const fixBy = b.day + slaDays(adv.severity);
         for (const dep of this.deployments.values()) {
-          const ver = dep.packages.get(adv.package);
-          if (ver !== undefined && inside(ver, adv.ranges)) {
+          const ver = dep.packages.get(pk);
+          if (ver !== undefined && inside(adv.ecosystem, ver, adv.ranges)) {
             let expMap = this.exposures.get(dep.deployment_id);
             if (!expMap) {
               expMap = new Map();
@@ -377,6 +492,7 @@ export class State {
             expMap.set(adv.advisory_id, {
               deployment_id: dep.deployment_id,
               advisory_id: adv.advisory_id,
+              ecosystem: adv.ecosystem,
               package: adv.package,
               version: ver,
               opened_day: b.day,
@@ -408,36 +524,43 @@ export class State {
         const v = validateScanBody(event.body);
         if (!v.ok) throw new Error(`invalid scan event: ${v.message}`);
         const b = v.value;
+        if (!allowStage2) {
+          for (const rawItem of event.body.packages) {
+            if (hasOwn(rawItem, 'ecosystem')) {
+              throw new Error('stage-2 field in stage-1 export');
+            }
+          }
+        }
         if (b.day < this.highestDay) throw new Error('stale scan event');
         const dep = this.deployments.get(event.deployment_id);
         if (!dep) throw new Error('unknown deployment in scan event');
         for (const item of b.packages) {
-          const set = this.releaseSets.get(item.package);
-          if (!set || !set.has(item.version)) {
+          if (this.getReleasedVersion(item.ecosystem, item.package, item.version) === null) {
             throw new Error('unknown release in scan event');
           }
         }
 
         const nextPkgs = new Map();
         for (const item of b.packages) {
-          nextPkgs.set(item.package, item.version);
+          nextPkgs.set(packageKey(item.ecosystem, item.package), item.version);
         }
         dep.packages = nextPkgs;
         dep.last_scan_day = b.day;
 
         const prevExps = this.exposures.get(dep.deployment_id);
         const nextExps = new Map();
-        for (const [pkg, ver] of nextPkgs.entries()) {
-          const advList = this.advisoriesByPackage.get(pkg);
+        for (const [pk, ver] of nextPkgs.entries()) {
+          const advList = this.advisoriesByPackage.get(pk);
           if (!advList) continue;
           for (const adv of advList) {
-            if (inside(ver, adv.ranges)) {
+            if (inside(adv.ecosystem, ver, adv.ranges)) {
               const existing = prevExps ? prevExps.get(adv.advisory_id) : undefined;
               if (existing) {
                 nextExps.set(adv.advisory_id, {
                   deployment_id: dep.deployment_id,
                   advisory_id: adv.advisory_id,
-                  package: pkg,
+                  ecosystem: adv.ecosystem,
+                  package: adv.package,
                   version: ver,
                   opened_day: existing.opened_day,
                   fix_by: existing.fix_by,
@@ -446,7 +569,8 @@ export class State {
                 nextExps.set(adv.advisory_id, {
                   deployment_id: dep.deployment_id,
                   advisory_id: adv.advisory_id,
-                  package: pkg,
+                  ecosystem: adv.ecosystem,
+                  package: adv.package,
                   version: ver,
                   opened_day: b.day,
                   fix_by: b.day + slaDays(adv.severity),
@@ -489,13 +613,26 @@ export class State {
         if (this.plans.has(b.day)) throw new Error('duplicate plan day');
         if (!Array.isArray(event.upgrades)) throw new Error('missing plan upgrades');
         for (const u of event.upgrades) {
-          if (
-            !isPlainObject(u) ||
-            Object.keys(u).length !== 3 ||
-            !isNonEmptyString(u.deployment_id) ||
-            !isNonEmptyString(u.package) ||
-            !isNonEmptyString(u.version)
-          ) {
+          if (!isPlainObject(u)) throw new Error('invalid upgrade entry in plan event');
+          const keyCount = Object.keys(u).length;
+          if (keyCount === 3) {
+            if (
+              !isNonEmptyString(u.deployment_id) ||
+              !isNonEmptyString(u.package) ||
+              !isNonEmptyString(u.version)
+            ) {
+              throw new Error('invalid upgrade entry in plan event');
+            }
+          } else if (allowStage2 && keyCount === 4) {
+            if (
+              !isNonEmptyString(u.deployment_id) ||
+              !isValidEcosystem(u.ecosystem) ||
+              !isNonEmptyString(u.package) ||
+              !isNonEmptyString(u.version)
+            ) {
+              throw new Error('invalid upgrade entry in plan event');
+            }
+          } else {
             throw new Error('invalid upgrade entry in plan event');
           }
         }
@@ -509,7 +646,7 @@ export class State {
     }
   }
 
-  applyLogEntry(entry) {
+  applyLogEntry(entry, options = {}) {
     if (!isPlainObject(entry)) throw new Error('log entry must be an object');
     const keys = Object.keys(entry);
     const expected = ['caller', 'key', 'path', 'bodyHash', 'status', 'response', 'event'];
@@ -531,7 +668,7 @@ export class State {
     }
 
     if (entry.event !== null) {
-      this.applyEvent(entry.event);
+      this.applyEvent(entry.event, options);
     }
     this.recordIdempotency(
       entry.caller,

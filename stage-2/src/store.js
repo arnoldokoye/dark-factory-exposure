@@ -12,7 +12,8 @@ import {
   validateResetBody,
 } from './validate.js';
 
-export const EXPORT_FORMAT = 'exposure-stage-1-export';
+export const EXPORT_FORMAT = 'exposure-stage-2-export';
+export const STAGE1_EXPORT_FORMAT = 'exposure-stage-1-export';
 export const EXPORT_VERSION = 1;
 const HEX64_RE = /^[0-9a-f]{64}$/;
 
@@ -105,7 +106,7 @@ export class Store {
     let lastSeq = 0;
     for (const row of rows) {
       const entry = mustParseExact(row.json);
-      state.applyLogEntry(entry);
+      state.applyLogEntry(entry, { allowStage2: true });
       lastSeq = row.seq;
     }
     this.resetPayload = reset;
@@ -119,7 +120,7 @@ export class Store {
     const seq = this.nextSeq;
     this.stmtInsertLog.run(seq, json);
     this.nextSeq = seq + 1;
-    this.state.applyLogEntry(entry);
+    this.state.applyLogEntry(entry, { allowStage2: true });
   }
 
   reset(validatedResetBody) {
@@ -156,8 +157,10 @@ export class Store {
     if (!isPlainObject(doc) || !hasExactKeys(doc, ['format', 'version', 'reset', 'log', 'digest'])) {
       return { ok: false, message: 'invalid export envelope' };
     }
+    const isStage2 = doc.format === EXPORT_FORMAT;
+    const isStage1 = doc.format === STAGE1_EXPORT_FORMAT;
     const version = toBoundedInt(doc.version, EXPORT_VERSION, EXPORT_VERSION);
-    if (doc.format !== EXPORT_FORMAT || version !== EXPORT_VERSION) {
+    if ((!isStage2 && !isStage1) || version !== EXPORT_VERSION) {
       return { ok: false, message: 'unsupported export format or version' };
     }
     if (typeof doc.digest !== 'string' || !HEX64_RE.test(doc.digest)) {
@@ -192,7 +195,7 @@ export class Store {
     const newState = State.fromReset(normReset);
     try {
       for (const entry of doc.log) {
-        newState.applyLogEntry(entry);
+        newState.applyLogEntry(entry, { allowStage2: isStage2 });
       }
     } catch (err) {
       return { ok: false, message: `export replay failed: ${err.message}` };
