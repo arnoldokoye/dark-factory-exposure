@@ -1,0 +1,545 @@
+import { inside } from './versions.js';
+import {
+  compareStrings,
+  hasOwn,
+  isNonEmptyString,
+  isPlainObject,
+  toBoundedInt,
+  validateAdvisoryBody,
+  validateChangeBody,
+  validateExploitedBody,
+  validatePlanBody,
+  validateReleaseBody,
+  validateScanBody,
+  validateTokenBody,
+} from './validate.js';
+
+const SAFE_PLAN_DAY_MAX = 9_000_000_000_000_000n;
+const BIG_BASE = 7_000_000; // exact multiple of 7
+const BIG_PAST = 700_000;   // exact multiple of 7
+const BIG_FUTURE = 5_600_000; // exact multiple of 7
+const BIG_WINDOW = 5_000_000n;
+
+export function slaDays(severity) {
+  if (severity >= 90) return 7n;
+  if (severity >= 70) return 30n;
+  if (severity >= 40) return 90n;
+  return 180n;
+}
+
+export function exposureWeight(criticality, severity, exploitedDay, fixBy, day) {
+  const multExp = (exploitedDay !== null && exploitedDay <= day) ? 10n : 1n;
+  const multOver = day > fixBy ? 5n : 1n;
+  return BigInt(criticality) * BigInt(severity) * multExp * multOver;
+}
+
+function mapBigDay(x, refDay, baseDay) {
+  const diff = x - refDay;
+  if (diff >= -BIG_WINDOW && diff <= BIG_WINDOW) {
+    return baseDay + Number(diff);
+  }
+  const wd = Number(((x % 7n) + 7n) % 7n);
+  if (diff < -BIG_WINDOW) {
+    return BIG_PAST + wd;
+  }
+  return baseDay + BIG_FUTURE + wd;
+}
+
+export class State {
+  constructor() {
+    this.highestDay = 0n;
+    this.teams = new Map();
+    this.deployments = new Map();
+    this.sortedDeploymentIds = [];
+    this.activeTokens = new Map();
+    this.callerToken = new Map();
+    this.seenTokens = new Set();
+    this.releases = new Map();
+    this.releaseSets = new Map();
+    this.advisories = new Map();
+    this.advisoriesByPackage = new Map();
+    this.exposures = new Map();
+    this.sortedExposureKeys = new Map();
+    this.plans = new Map();
+    this.idempotency = new Map();
+  }
+
+  static fromReset(reset) {
+    const s = new State();
+    if (reset === null) return s;
+
+    s._registerToken('feed', 'feed', null, reset.feed_token);
+    s._registerToken('scanner', 'scanner', null, reset.scanner_token);
+    s._registerToken('ops', 'ops', null, reset.ops_token);
+
+    for (const t of reset.teams) {
+      s.teams.set(t.team_id, { team_id: t.team_id });
+      s._registerToken(`team:${t.team_id}`, 'team', t.team_id, t.token);
+    }
+
+    const depIds = [];
+    for (const d of reset.deployments) {
+      s.deployments.set(d.deployment_id, {
+        deployment_id: d.deployment_id,
+        team_id: d.team_id,
+        criticality: d.criticality,
+        windows: [...d.windows],
+        packages: new Map(),
+        last_scan_day: null,
+      });
+      depIds.push(d.deployment_id);
+    }
+    depIds.sort(compareStrings);
+    s.sortedDeploymentIds = depIds;
+    return s;
+  }
+
+  _registerToken(callerId, role, teamId, token) {
+    const oldToken = this.callerToken.get(callerId);
+    if (oldToken !== undefined) {
+      this.activeTokens.delete(oldToken);
+    }
+    this.callerToken.set(callerId, token);
+    this.activeTokens.set(token, { callerId, role, teamId });
+    this.seenTokens.add(token);
+  }
+
+  authenticate(token) {
+    return this.activeTokens.get(token) || null;
+  }
+
+  lookupIdempotency(callerId, key) {
+    const m = this.idempotency.get(callerId);
+    if (!m) return null;
+    return m.get(key) || null;
+  }
+
+  recordIdempotency(callerId, key, path, bodyHash, status, response) {
+    let m = this.idempotency.get(callerId);
+    if (!m) {
+      m = new Map();
+      this.idempotency.set(callerId, m);
+    }
+    m.set(key, { path, bodyHash, status, response });
+  }
+
+  formatDeployment(d) {
+    const pkgNames = Array.from(d.packages.keys()).sort(compareStrings);
+    const packages = pkgNames.map((pkg) => ({
+      package: pkg,
+      version: d.packages.get(pkg),
+    }));
+    return {
+      deployment_id: d.deployment_id,
+      team_id: d.team_id,
+      criticality: d.criticality,
+      windows: [...d.windows],
+      packages,
+      last_scan_day: d.last_scan_day,
+    };
+  }
+
+  formatAdvisory(adv) {
+    return {
+      advisory_id: adv.advisory_id,
+      package: adv.package,
+      ranges: adv.ranges.map((r) => ({ introduced: r.introduced, fixed: r.fixed })),
+      severity: adv.severity,
+      likelihood: adv.likelihood,
+      published_day: adv.published_day,
+      exploited_day: adv.exploited_day,
+    };
+  }
+
+  _getSortedAdvIds(depId) {
+    let keys = this.sortedExposureKeys.get(depId);
+    if (!keys) {
+      const expMap = this.exposures.get(depId);
+      if (!expMap || expMap.size === 0) return [];
+      keys = Array.from(expMap.keys()).sort(compareStrings);
+      this.sortedExposureKeys.set(depId, keys);
+    }
+    return keys;
+  }
+
+  getExposures({ caller, deploymentId, limit, after }) {
+    const depList = deploymentId !== null ? [deploymentId] : this.sortedDeploymentIds;
+    const out = [];
+    const day = this.highestDay;
+    const afterDep = after ? after[0] : null;
+    const afterAdv = after ? after[1] : null;
+
+    for (const depId of depList) {
+      if (afterDep !== null && depId < afterDep) continue;
+      const dep = this.deployments.get(depId);
+      if (!dep) continue;
+      if (caller.role === 'team' && dep.team_id !== caller.teamId) continue;
+
+      const expMap = this.exposures.get(depId);
+      if (!expMap || expMap.size === 0) continue;
+
+      const advIds = this._getSortedAdvIds(depId);
+      const sameDep = afterDep !== null && depId === afterDep;
+
+      for (const advId of advIds) {
+        if (sameDep && advId <= afterAdv) continue;
+        if (out.length === limit) {
+          return { exposures: out, has_more: true };
+        }
+        const exp = expMap.get(advId);
+        const adv = this.advisories.get(advId);
+        out.push({
+          deployment_id: exp.deployment_id,
+          advisory_id: exp.advisory_id,
+          package: exp.package,
+          version: exp.version,
+          opened_day: exp.opened_day,
+          fix_by: exp.fix_by,
+          exploited: adv.exploited_day !== null,
+          overdue: day > exp.fix_by,
+        });
+      }
+    }
+
+    return { exposures: out, has_more: false };
+  }
+
+  getSummary() {
+    let openExposures = 0;
+    let overdue = 0;
+    let exploitedOpen = 0;
+    let risk = 0n;
+    const day = this.highestDay;
+
+    for (const [depId, expMap] of this.exposures.entries()) {
+      const dep = this.deployments.get(depId);
+      const crit = dep.criticality;
+      for (const [advId, exp] of expMap.entries()) {
+        const adv = this.advisories.get(advId);
+        openExposures++;
+        const isOverdue = day > exp.fix_by;
+        const isExploited = adv.exploited_day !== null;
+        if (isOverdue) overdue++;
+        if (isExploited) exploitedOpen++;
+        risk += exposureWeight(crit, adv.severity, adv.exploited_day, exp.fix_by, day);
+      }
+    }
+
+    return {
+      day,
+      open_exposures: openExposures,
+      overdue,
+      exploited_open: exploitedOpen,
+      risk,
+    };
+  }
+
+  /**
+   * Project exact BigInt days into safe Number space for the pure planner,
+   * preserving exact day mod 7, exact relative day offsets, and latest plans per weekday.
+   */
+  buildPlannerInput(day, slots) {
+    const direct = day <= SAFE_PLAN_DAY_MAX;
+    const planDay = direct ? Number(day) : BIG_BASE + Number(day % 7n);
+    const toDay = direct ? (x) => Number(x) : (x) => mapBigDay(x, day, planDay);
+
+    const advisories = new Map();
+    for (const [id, adv] of this.advisories) {
+      advisories.set(id, {
+        advisory_id: adv.advisory_id,
+        package: adv.package,
+        ranges: adv.ranges,
+        severity: adv.severity,
+        likelihood: adv.likelihood,
+        published_day: toDay(adv.published_day),
+        exploited_day: adv.exploited_day === null ? null : toDay(adv.exploited_day),
+      });
+    }
+
+    const exposures = new Map();
+    for (const [depId, expMap] of this.exposures) {
+      const mapped = new Map();
+      for (const [advId, exp] of expMap) {
+        mapped.set(advId, {
+          opened_day: toDay(exp.opened_day),
+          fix_by: toDay(exp.fix_by),
+        });
+      }
+      exposures.set(depId, mapped);
+    }
+
+    const plans = new Map();
+    if (direct) {
+      for (const [d, p] of this.plans) {
+        const nd = Number(d);
+        plans.set(nd, { day: nd, slots: p.slots });
+      }
+    } else {
+      const latestByWd = new Map();
+      for (const p of this.plans.values()) {
+        if (p.day < day) {
+          const wd = Number(p.day % 7n);
+          const prev = latestByWd.get(wd);
+          if (!prev || p.day > prev.day) {
+            latestByWd.set(wd, p);
+          }
+        }
+      }
+      for (const [wd, p] of latestByWd) {
+        const mappedDay = BIG_BASE - 7 + wd;
+        plans.set(mappedDay, { day: mappedDay, slots: p.slots });
+      }
+    }
+
+    return {
+      day: planDay,
+      slots,
+      deployments: this.deployments,
+      releases: this.releases,
+      advisories,
+      exposures,
+      plans,
+    };
+  }
+
+  applyEvent(event) {
+    if (!isPlainObject(event) || typeof event.type !== 'string') {
+      throw new Error('invalid event object');
+    }
+
+    switch (event.type) {
+      case 'token': {
+        const v = validateTokenBody(event.body);
+        if (!v.ok) throw new Error(`invalid token event: ${v.message}`);
+        const b = v.value;
+        if (b.day < this.highestDay) throw new Error('stale token event');
+        if (this.seenTokens.has(b.token)) throw new Error('duplicate token in event');
+        if (hasOwn(b, 'role')) {
+          this._registerToken(b.role, b.role, null, b.token);
+        } else {
+          if (!this.teams.has(b.team_id)) throw new Error('unknown team in token event');
+          this._registerToken(`team:${b.team_id}`, 'team', b.team_id, b.token);
+        }
+        if (b.day > this.highestDay) this.highestDay = b.day;
+        return;
+      }
+
+      case 'release': {
+        const v = validateReleaseBody(event.body);
+        if (!v.ok) throw new Error(`invalid release event: ${v.message}`);
+        const b = v.value;
+        if (b.day < this.highestDay) throw new Error('stale release event');
+        let set = this.releaseSets.get(b.package);
+        if (!set) {
+          set = new Set();
+          this.releaseSets.set(b.package, set);
+          this.releases.set(b.package, []);
+        }
+        if (set.has(b.version)) throw new Error('duplicate release in event');
+        set.add(b.version);
+        this.releases.get(b.package).push(b.version);
+        if (b.day > this.highestDay) this.highestDay = b.day;
+        return;
+      }
+
+      case 'advisory': {
+        const v = validateAdvisoryBody(event.body);
+        if (!v.ok) throw new Error(`invalid advisory event: ${v.message}`);
+        const b = v.value;
+        if (b.day < this.highestDay) throw new Error('stale advisory event');
+        if (this.advisories.has(b.advisory_id)) throw new Error('duplicate advisory in event');
+        const adv = {
+          advisory_id: b.advisory_id,
+          package: b.package,
+          ranges: b.ranges.map((r) => ({ introduced: r.introduced, fixed: r.fixed })),
+          severity: b.severity,
+          likelihood: b.likelihood,
+          published_day: b.day,
+          exploited_day: null,
+        };
+        this.advisories.set(adv.advisory_id, adv);
+        let list = this.advisoriesByPackage.get(adv.package);
+        if (!list) {
+          list = [];
+          this.advisoriesByPackage.set(adv.package, list);
+        }
+        list.push(adv);
+
+        const fixBy = b.day + slaDays(adv.severity);
+        for (const dep of this.deployments.values()) {
+          const ver = dep.packages.get(adv.package);
+          if (ver !== undefined && inside(ver, adv.ranges)) {
+            let expMap = this.exposures.get(dep.deployment_id);
+            if (!expMap) {
+              expMap = new Map();
+              this.exposures.set(dep.deployment_id, expMap);
+            }
+            expMap.set(adv.advisory_id, {
+              deployment_id: dep.deployment_id,
+              advisory_id: adv.advisory_id,
+              package: adv.package,
+              version: ver,
+              opened_day: b.day,
+              fix_by: fixBy,
+            });
+            this.sortedExposureKeys.delete(dep.deployment_id);
+          }
+        }
+        if (b.day > this.highestDay) this.highestDay = b.day;
+        return;
+      }
+
+      case 'exploited': {
+        if (typeof event.advisory_id !== 'string') throw new Error('missing advisory_id');
+        const v = validateExploitedBody(event.body);
+        if (!v.ok) throw new Error(`invalid exploited event: ${v.message}`);
+        const b = v.value;
+        if (b.day < this.highestDay) throw new Error('stale exploited event');
+        const adv = this.advisories.get(event.advisory_id);
+        if (!adv) throw new Error('unknown advisory in exploited event');
+        if (adv.exploited_day !== null) throw new Error('advisory already exploited');
+        adv.exploited_day = b.day;
+        if (b.day > this.highestDay) this.highestDay = b.day;
+        return;
+      }
+
+      case 'scan': {
+        if (typeof event.deployment_id !== 'string') throw new Error('missing deployment_id');
+        const v = validateScanBody(event.body);
+        if (!v.ok) throw new Error(`invalid scan event: ${v.message}`);
+        const b = v.value;
+        if (b.day < this.highestDay) throw new Error('stale scan event');
+        const dep = this.deployments.get(event.deployment_id);
+        if (!dep) throw new Error('unknown deployment in scan event');
+        for (const item of b.packages) {
+          const set = this.releaseSets.get(item.package);
+          if (!set || !set.has(item.version)) {
+            throw new Error('unknown release in scan event');
+          }
+        }
+
+        const nextPkgs = new Map();
+        for (const item of b.packages) {
+          nextPkgs.set(item.package, item.version);
+        }
+        dep.packages = nextPkgs;
+        dep.last_scan_day = b.day;
+
+        const prevExps = this.exposures.get(dep.deployment_id);
+        const nextExps = new Map();
+        for (const [pkg, ver] of nextPkgs.entries()) {
+          const advList = this.advisoriesByPackage.get(pkg);
+          if (!advList) continue;
+          for (const adv of advList) {
+            if (inside(ver, adv.ranges)) {
+              const existing = prevExps ? prevExps.get(adv.advisory_id) : undefined;
+              if (existing) {
+                nextExps.set(adv.advisory_id, {
+                  deployment_id: dep.deployment_id,
+                  advisory_id: adv.advisory_id,
+                  package: pkg,
+                  version: ver,
+                  opened_day: existing.opened_day,
+                  fix_by: existing.fix_by,
+                });
+              } else {
+                nextExps.set(adv.advisory_id, {
+                  deployment_id: dep.deployment_id,
+                  advisory_id: adv.advisory_id,
+                  package: pkg,
+                  version: ver,
+                  opened_day: b.day,
+                  fix_by: b.day + slaDays(adv.severity),
+                });
+              }
+            }
+          }
+        }
+
+        if (nextExps.size > 0) {
+          this.exposures.set(dep.deployment_id, nextExps);
+        } else {
+          this.exposures.delete(dep.deployment_id);
+        }
+        this.sortedExposureKeys.delete(dep.deployment_id);
+
+        if (b.day > this.highestDay) this.highestDay = b.day;
+        return;
+      }
+
+      case 'change': {
+        if (typeof event.deployment_id !== 'string') throw new Error('missing deployment_id');
+        const v = validateChangeBody(event.body);
+        if (!v.ok) throw new Error(`invalid change event: ${v.message}`);
+        const b = v.value;
+        if (b.day < this.highestDay) throw new Error('stale change event');
+        const dep = this.deployments.get(event.deployment_id);
+        if (!dep) throw new Error('unknown deployment in change event');
+        if (hasOwn(b, 'criticality')) dep.criticality = b.criticality;
+        if (hasOwn(b, 'windows')) dep.windows = [...b.windows];
+        if (b.day > this.highestDay) this.highestDay = b.day;
+        return;
+      }
+
+      case 'plan': {
+        const v = validatePlanBody(event.body);
+        if (!v.ok) throw new Error(`invalid plan event: ${v.message}`);
+        const b = v.value;
+        if (b.day < this.highestDay) throw new Error('stale plan event');
+        if (this.plans.has(b.day)) throw new Error('duplicate plan day');
+        if (!Array.isArray(event.upgrades)) throw new Error('missing plan upgrades');
+        for (const u of event.upgrades) {
+          if (
+            !isPlainObject(u) ||
+            Object.keys(u).length !== 3 ||
+            !isNonEmptyString(u.deployment_id) ||
+            !isNonEmptyString(u.package) ||
+            !isNonEmptyString(u.version)
+          ) {
+            throw new Error('invalid upgrade entry in plan event');
+          }
+        }
+        this.plans.set(b.day, { day: b.day, slots: b.slots });
+        if (b.day > this.highestDay) this.highestDay = b.day;
+        return;
+      }
+
+      default:
+        throw new Error(`unknown event type: ${event.type}`);
+    }
+  }
+
+  applyLogEntry(entry) {
+    if (!isPlainObject(entry)) throw new Error('log entry must be an object');
+    const keys = Object.keys(entry);
+    const expected = ['caller', 'key', 'path', 'bodyHash', 'status', 'response', 'event'];
+    if (keys.length !== expected.length) throw new Error('unexpected log entry fields');
+    for (const k of expected) {
+      if (!hasOwn(entry, k)) throw new Error(`missing log entry field ${k}`);
+    }
+    if (!isNonEmptyString(entry.caller)) throw new Error('invalid log caller');
+    if (!isNonEmptyString(entry.key) || entry.key.length > 200) throw new Error('invalid log key');
+    if (!isNonEmptyString(entry.path)) throw new Error('invalid log path');
+    if (!isNonEmptyString(entry.bodyHash)) throw new Error('invalid log bodyHash');
+    const status = toBoundedInt(entry.status, 200, 599);
+    if (status === null) {
+      throw new Error('invalid log status');
+    }
+    if (!isPlainObject(entry.response)) throw new Error('invalid log response');
+    if (this.lookupIdempotency(entry.caller, entry.key) !== null) {
+      throw new Error('duplicate idempotency key in log');
+    }
+
+    if (entry.event !== null) {
+      this.applyEvent(entry.event);
+    }
+    this.recordIdempotency(
+      entry.caller,
+      entry.key,
+      entry.path,
+      entry.bodyHash,
+      status,
+      entry.response
+    );
+  }
+}
