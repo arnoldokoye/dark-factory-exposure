@@ -1,0 +1,353 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { planProblem } from '../src/planner/check.js';
+import { daysToFix } from '../src/planner/common.js';
+import { makePlan } from '../src/planner/index.js';
+import { buildCatalog, oldestCloser, positionOf } from '../src/planner/catalog.js';
+import {
+  compareVersions, inside, packageKey, splitPackageKey, versionKey,
+} from '../src/versions.js';
+
+const RANGE = [{ introduced: '1.0.0', fixed: '1.2.0' }];
+
+const keyOf = (name) => (name.includes('/') ? name : `plain/${name}`);
+const keyed = (rows) => new Map(Object.entries(rows).map(([name, row]) => [keyOf(name), row]));
+
+/** A planner input from short rows; a package without an ecosystem is `plain`. Exposures follow
+ *  from rule 2 and open on `day` unless `opened` says otherwise. */
+function world({ day = 7, slots = 10, deployments, releases, advisories, opened = {}, plans, yanked = {}, freezes = {} }) {
+  const input = {
+    day, slots, plans, yanked: keyed(yanked), freezes: new Map(Object.entries(freezes)),
+    deployments: new Map(deployments.map(([id, packages, extra]) => [id, {
+      deployment_id: id, criticality: 1, windows: [0, 1, 2, 3, 4, 5, 6], ...extra, packages: keyed(packages),
+    }])),
+    releases: keyed(releases),
+    advisories: new Map(advisories.map(([id, name, ranges, severity, extra]) => [id, {
+      advisory_id: id, ...splitPackageKey(keyOf(name)), ranges, severity, likelihood: 0,
+      published_day: day, exploited_day: null, ...extra,
+    }])),
+    exposures: new Map(),
+  };
+  for (const [id, deployment] of input.deployments) {
+    const open = new Map();
+    for (const [advisoryId, { ecosystem, package: name, ranges, severity }] of input.advisories) {
+      const running = deployment.packages.get(packageKey(ecosystem, name));
+      if (running === undefined || !inside(ecosystem, running, ranges)) continue;
+      const openedDay = opened[`${id}/${advisoryId}`] ?? day;
+      open.set(advisoryId, { opened_day: openedDay, fix_by: openedDay + daysToFix(severity) });
+    }
+    if (open.size) input.exposures.set(id, open);
+  }
+  return input;
+}
+
+const short = (upgrades) => upgrades.map((u) =>
+  `${u.deployment_id} ${u.ecosystem === 'plain' ? '' : `${u.ecosystem}/`}${u.package} ${u.version}`);
+
+test('start: weight on the day decides, then deployment, then advisory', () => {
+  const input = world({
+    day: 40,
+    deployments: [['b', { x: '1.0.0', y: '1.0.0' }], ['a', { x: '1.0.0' }], ['c', { x: '1.0.0' }, { criticality: 2 }]],
+    releases: { x: ['1.2.0', '1.0.0', '1.3.0'], y: ['1.0.0', '1.2.0'] },
+    advisories: [['A2', 'x', RANGE, 50], ['A1', 'y', RANGE, 50]],
+  });
+  assert.deepEqual(short(makePlan(input, 'start')), ['c x 1.2.0', 'a x 1.2.0', 'b y 1.2.0', 'b x 1.2.0']);
+  input.exposures.get('b').get('A1').fix_by = 40;          // due today: not overdue yet
+  assert.equal(short(makePlan(input, 'start'))[0], 'c x 1.2.0');
+  input.exposures.get('b').get('A1').fix_by = 39;          // x5
+  assert.equal(short(makePlan(input, 'start'))[0], 'b y 1.2.0');
+  input.advisories.get('A2').exploited_day = 40;           // x10
+  assert.deepEqual(short(makePlan(input, 'start')).slice(0, 2), ['c x 1.2.0', 'a x 1.2.0']);
+});
+
+test('start: the first advisory of a package picks the oldest version outside its own ranges', () => {
+  const input = world({
+    deployments: [['a', { x: '1.0.0' }]],
+    releases: { x: ['1.3.0', '1.1.0', '1.0.0'] },
+    advisories: [['A1', 'x', [{ introduced: '1.0.0', fixed: '1.1.0' }], 90], ['A2', 'x', RANGE, 10]],
+  });
+  assert.deepEqual(short(makePlan(input, 'start')), ['a x 1.1.0']);
+  assert.deepEqual(short(makePlan(input, 'best')), ['a x 1.3.0'], 'best closes both');
+});
+
+for (const policy of ['start', 'best']) {
+  test(`${policy}: no slots, no window, no fix released: nothing planned`, () => {
+    const parts = {
+      deployments: [['a', { x: '1.0.0' }]], releases: { x: ['1.0.0', '1.2.0'] },
+      advisories: [['A1', 'x', RANGE, 50]],
+    };
+    assert.deepEqual(makePlan(world({ ...parts, slots: 0 }), policy), []);
+    assert.deepEqual(makePlan(world({ ...parts, deployments: [['a', { x: '1.0.0' }, { windows: [1] }]] }), policy), []);
+    assert.deepEqual(makePlan(world({ ...parts, releases: { x: ['1.0.0', '1.1.0'] } }), policy), []);
+    assert.deepEqual(makePlan(world({ ...parts, deployments: [['a', {}]] }), policy), []);
+  });
+
+  test(`${policy}: a severity-0 exposure is still closed when a slot is free`, () => {
+    const input = world({
+      deployments: [['a', { x: '1.0.0' }]], releases: { x: ['1.0.0', '1.2.0'] },
+      advisories: [['A1', 'x', RANGE, 0]],
+    });
+    assert.deepEqual(short(makePlan(input, policy)), ['a x 1.2.0']);
+  });
+}
+
+test('best: a closing upgrade that opens something worse is made only because rule 4 asks', () => {
+  const input = world({
+    deployments: [['a', { x: '1.0.0' }]], releases: { x: ['1.0.0', '1.2.0'] },
+    advisories: [['A1', 'x', RANGE, 1], ['A2', 'x', [{ introduced: '1.2.0', fixed: null }], 90]],
+  });
+  assert.deepEqual(short(makePlan(input, 'best')), ['a x 1.2.0']);
+});
+
+test('best: with one slot, the deployment that cannot wait goes first', () => {
+  const input = world({
+    slots: 1, deployments: [['a', { x: '1.0.0' }], ['b', { x: '1.0.0' }, { windows: [0] }]],
+    releases: { x: ['1.0.0', '1.2.0'] }, advisories: [['A1', 'x', RANGE, 50]],
+  });
+  assert.deepEqual(short(makePlan(input, 'best')), ['b x 1.2.0']);
+});
+
+test('best: one upgrade closing many small exposures beats one closing a larger single one', () => {
+  const input = world({
+    slots: 1, deployments: [['a', { x: '1.0.0' }], ['b', { y: '1.0.0' }]],
+    releases: { x: ['1.0.0', '1.2.0'], y: ['1.0.0', '1.2.0'] },
+    advisories: [['A1', 'x', RANGE, 60], ...[2, 3, 4, 5].map((n) => [`A${n}`, 'y', RANGE, 50])],
+  });
+  assert.deepEqual(short(makePlan(input, 'start')), ['a x 1.2.0']);
+  assert.deepEqual(short(makePlan(input, 'best')), ['b y 1.2.0']);
+});
+
+test('an unknown policy is an error', () => {
+  assert.throws(() => makePlan(world({ deployments: [], releases: {}, advisories: [] }), 'other'));
+});
+
+/** A small deterministic generator, so a failure can be repeated from its seed. */
+function randomWorld(seed) {
+  let state = seed * 2654435761 % 2 ** 32;
+  const below = (n) => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return Math.floor(state / 2 ** 32 * n);
+  };
+  const pick = (list) => list[below(list.length)];
+  const spelled = {
+    plain: () => `1.${below(4)}.${below(3)}`,
+    wren: () => `1.${below(4)}.0${pick(['', '-rc.1', '-2', '+b1', '+b2'])}`,
+    heron: () => `1.${below(4)}${pick(['', '.0', 'rc1', '.post1', '.dev0'])}`,
+    crane: () => `1.${below(4)}${pick(['', '-0', '-1', '~rc1', '+x'])}`,
+  };
+  const bound = { plain: (n) => `1.${n}.0`, wren: (n) => `1.${n}.0`, heron: (n) => `1.${n}`, crane: (n) => `0:1.${n}` };
+  const releases = {};
+  const yanked = {};
+  for (const key of ['plain/p', 'plain/q', 'wren/p', 'heron/p', 'crane/r']) {
+    const { ecosystem } = splitPackageKey(key);
+    const list = new Map(Array.from({ length: 2 + below(7) }, spelled[ecosystem])
+      .map((text) => [versionKey(ecosystem, text), text]));
+    releases[key] = [...list.values()];
+    if (!below(3)) yanked[key] = releases[key].filter(() => !below(3));
+  }
+  const range = (ecosystem) => {
+    const [a, b] = [bound[ecosystem](below(3)), bound[ecosystem](3 + below(3))];
+    return [{ introduced: below(4) ? a : null, fixed: below(4) ? b : null }];
+  };
+  const day = below(60);
+  return world({
+    day, slots: below(3) ? below(6) : 1000, yanked,
+    freezes: { d1: [{ from: day - 1, until: day }], d2: [{ from: day + 1, until: day + 3 }] },
+    deployments: Array.from({ length: 6 }, (_, i) => [`d${i}`, Object.fromEntries(Object.entries(releases)
+      .filter(() => below(3)).map(([name, list]) => [name, pick(list)])),
+    { criticality: 1 + below(5), windows: [...new Set([below(7), below(7), day % 7])] }]),
+    releases,
+    advisories: Array.from({ length: 12 }, (_, i) => {
+      const key = below(9) ? pick(Object.keys(releases)) : 'heron/unreleased';
+      return [`A${i}`, key, range(splitPackageKey(key).ecosystem), below(3) ? below(101) : 0,
+        { likelihood: below(2) ? below(1001) : 1000, published_day: Math.max(0, day - below(20)),
+          exploited_day: below(5) ? null : day }];
+    }),
+    plans: new Map([[0, { day: 0, slots: 3 }]]),
+  });
+}
+
+test('both policies keep rules 3 and 4 and leave their input alone on 1,500 random fleets', () => {
+  const quiet = console.error;
+  const complaints = [];
+  console.error = (line) => complaints.push(line);
+  try {
+    for (let seed = 1; seed <= 1500; seed += 1) {
+      const input = randomWorld(seed);
+      const before = structuredClone(input);
+      for (const policy of ['start', 'best']) {
+        const upgrades = makePlan(input, policy);
+        assert.equal(planProblem(input, upgrades), null, `seed ${seed} ${policy}`);
+        assert.deepEqual(makePlan(input, policy), upgrades, 'the same input gives the same plan');
+      }
+      assert.deepEqual(input, before);
+    }
+  } finally {
+    console.error = quiet;
+  }
+  assert.deepEqual(complaints, [], 'the fallback was never needed');
+});
+
+test('the checker sees each broken rule', () => {
+  const input = world({
+    slots: 2, deployments: [['a', { x: '1.0.0', y: '1.2.0' }], ['b', { x: '1.0.0' }, { windows: [1] }]],
+    releases: { x: ['1.0.0', '1.2.0'], y: ['1.0.0', '1.2.0'] }, advisories: [['A1', 'x', RANGE, 5]],
+  });
+  const up = (deployment_id, name, version) => ({ deployment_id, ecosystem: 'plain', package: name, version });
+  assert.equal(planProblem(input, [up('a', 'x', '1.2.0')]), null);
+  assert.match(planProblem(input, []), /could be closed/);
+  assert.match(planProblem(input, [up('b', 'x', '1.2.0')]), /outside its windows or frozen/);
+  assert.match(planProblem(input, [up('a', 'z', '1.2.0')]), /not running/);
+  assert.match(planProblem(input, [up('a', 'x', '1.9.0')]), /unreleased/);
+  assert.match(planProblem(input, [up('a', 'y', '1.0.0')]), /not newer/);
+  assert.match(planProblem(input, [up('a', 'x', '1.2.0'), up('a', 'x', '1.2.0')]), /twice/);
+  assert.match(planProblem({ ...input, slots: 0 }, [up('a', 'x', '1.2.0')]), /slots/);
+});
+
+test('the catalog finds the same oldest closing release as reading the rules word by word', () => {
+  let found = 0;
+  for (let seed = 1; seed <= 500; seed += 1) {
+    const input = randomWorld(seed);
+    for (const advisory of input.advisories.values()) advisory.ranges.push(advisory.ranges[0], { introduced: null, fixed: { plain: '1.0.2', wren: '1.0.0-3', heron: '1.0.post1', crane: '1.0-1' }[advisory.ecosystem] });
+    const catalog = buildCatalog(input);
+    for (const [id, { ecosystem, package: name, ranges }] of input.advisories) {
+      const key = packageKey(ecosystem, name);
+      const entry = catalog.packages.get(key);
+      for (const running of input.releases.get(key) ?? []) {
+        const gone = (input.yanked.get(key) ?? []).map((v) => versionKey(ecosystem, v));
+        const expected = input.releases.get(key).filter((v) => compareVersions(ecosystem, v, running) > 0
+          && !inside(ecosystem, v, ranges) && !gone.includes(versionKey(ecosystem, v)))
+          .sort((a, b) => compareVersions(ecosystem, a, b))[0];
+        const at = oldestCloser(entry, positionOf(entry, running), catalog.spans.get(id));
+        assert.equal(entry.versions[at], expected, `seed ${seed}`);
+        found += at >= 0;
+      }
+    }
+  }
+  assert.ok(found > 1000);
+});
+
+test('days as BigInts, or beyond exact numbers, plan like the same days shifted by whole weeks', () => {
+  const weeks = 7n * (2n ** 60n);
+  for (let seed = 1; seed <= 200; seed += 1) {
+    const input = randomWorld(seed);
+    const far = structuredClone(input);
+    const later = (day) => (day === null ? null : BigInt(day) + weeks);
+    far.day = later(far.day);
+    for (const a of far.advisories.values()) {
+      a.published_day = later(a.published_day);
+      a.exploited_day = later(a.exploited_day);
+    }
+    for (const open of far.exposures.values()) for (const e of open.values()) {
+      e.opened_day = later(e.opened_day);
+      e.fix_by = later(e.fix_by);
+    }
+    for (const plan of far.plans.values()) plan.day = later(plan.day);
+    for (const freeze of [...far.freezes.values()].flat()) {
+      freeze.from = later(freeze.from);
+      freeze.until = later(freeze.until);
+    }
+    for (const policy of ['start', 'best']) assert.deepEqual(makePlan(far, policy), makePlan(input, policy));
+  }
+});
+
+for (const ecosystem of ['plain', 'crane']) {
+  test(`one ${ecosystem} package with nearly every release and every advisory plans well within a second`, () => {
+    const list = Array.from({ length: 2901 }, (_, i) => `1.${i}.0`);
+    const name = `${ecosystem}/x`;
+    const input = world({
+      day: 179, slots: 200,
+      deployments: Array.from({ length: 300 }, (_, i) => [`d${i}`, { [name]: list[i] }]),
+      releases: { [name]: list }, yanked: { [name]: list.slice(1000, 2000) },
+      advisories: Array.from({ length: 600 }, (_, i) => [`A${i}`, name,
+        Array.from({ length: 10 }, (__, r) => ({ introduced: `1.${r * 280}.0`, fixed: `1.${r * 280 + 270 - i % 9}.0` })),
+        40 + i % 61, { published_day: i % 179 }]),
+    });
+    for (const open of input.exposures.values()) for (const e of open.values()) e.fix_by = 100;
+    for (const policy of ['start', 'best']) {
+      const started = performance.now();
+      const upgrades = makePlan(input, policy);
+      const took = performance.now() - started;
+      assert.equal(planProblem(input, upgrades), null);
+      assert.ok(took < 700, `${policy} took ${took} ms`);
+      if (process.env.TIMING) console.error(ecosystem, policy, took);
+    }
+  });
+}
+
+const FIX = [{ introduced: null, fixed: '2.0' }];
+
+for (const policy of ['start', 'best']) {
+  test(`${policy}: upgrades of one heron package to one version share a slot; ecosystems do not`, () => {
+    const parts = {
+      deployments: ['d1', 'd2', 'd3'].map((id) => [id, { 'heron/libz': '1.0', 'crane/libz': '1.0', libz: '1.0.0' }]),
+      releases: { 'heron/libz': ['1.0', '2.0'], 'crane/libz': ['1.0', '2.0'], libz: ['1.0.0', '2.0.0'] },
+      advisories: [['A1', 'heron/libz', FIX, 80], ['A2', 'crane/libz', FIX, 60],
+        ['A3', 'libz', [{ introduced: null, fixed: '2.0.0' }], 40]],
+    };
+    const count = (slots) => makePlan(world({ ...parts, slots }), policy).length;
+    assert.deepEqual([0, 1, 2, 3, 4, 5, 9].map(count), [0, 3, 6, 7, 8, 9, 9]);
+    assert.deepEqual(short(makePlan(world({ ...parts, slots: 1 }), policy)).sort(),
+      ['d1 heron/libz 2.0', 'd2 heron/libz 2.0', 'd3 heron/libz 2.0']);
+  });
+
+  test(`${policy}: never to a yanked release, however the yank wrote it`, () => {
+    const parts = { deployments: [['a', { 'heron/x': '0!1.0.0' }]], releases: { 'heron/x': ['1.0', '2.0', '2.1'] },
+      advisories: [['A1', 'heron/x', FIX, 50]] };
+    assert.deepEqual(short(makePlan(world({ ...parts, yanked: { 'heron/x': ['2.0.0'] } }), policy)), ['a heron/x 2.1']);
+    assert.deepEqual(makePlan(world({ ...parts, yanked: { 'heron/x': ['2.0.0', '2.1'] } }), policy), []);
+  });
+
+  test(`${policy}: a deployment is frozen from the first to the last day of each freeze`, () => {
+    const on = (day) => makePlan(world({
+      day, deployments: [['a', { x: '1.0.0' }]], releases: { x: ['1.0.0', '1.2.0'] },
+      advisories: [['A1', 'x', RANGE, 50]], freezes: { a: [{ from: 12, until: 15 }, { from: 14, until: 17 }] },
+    }), policy).length;
+    assert.deepEqual([11, 12, 15, 16, 17, 18].map(on), [1, 0, 0, 0, 0, 1]);
+  });
+}
+
+test('start: with no slot left, a newer version that already has one closes the exposure', () => {
+  const input = world({
+    slots: 1, deployments: [['a', { 'heron/x': '1.0' }, { criticality: 5 }], ['b', { 'heron/x': '1.5' }], ['c', { 'heron/x': '3.0' }]],
+    releases: { 'heron/x': ['1.0', '1.5', '1.6', '2.0', '3.0', '4.0'] },
+    advisories: [['A1', 'heron/x', [{ introduced: '1.0', fixed: '1.2' }], 0, {}], ['A2', 'heron/x', FIX, 90],
+      ['A3', 'heron/x', [{ introduced: '1.5', fixed: '1.6' }], 100, { exploited_day: 7 }],
+      ['A4', 'heron/x', [{ introduced: '3.0', fixed: '4.0' }], 5]],
+  });
+  // b/A3 weighs most and takes 1.6; a/A2 wants 2.0, b is done, c wants 4.0: no slot, passed over;
+  // a/A1 is closed by 1.5, but 1.6 is the version that is paid
+  assert.deepEqual(short(makePlan(input, 'start')), ['b heron/x 1.6', 'a heron/x 1.6']);
+});
+
+test('start: the upgrade names the release as it was released', () => {
+  const input = world({ deployments: [['a', { 'crane/x': '1.0' }]], releases: { 'crane/x': ['0:1.0-0', '0:2.00'] },
+    advisories: [['A1', 'crane/x', FIX, 50]] });
+  for (const policy of ['start', 'best']) assert.deepEqual(short(makePlan(input, policy)), ['a crane/x 0:2.00']);
+});
+
+test('best: a paid version takes along deployments that are only behind, and spare slots prevent', () => {
+  const parts = {
+    deployments: [['a', { 'heron/x': '1.0' }], ['b', { 'heron/x': '2.0' }], ['c', { y: '1.0.0' }]],
+    releases: { 'heron/x': ['1.0', '2.0', '2.1'], y: ['1.0.0', '1.1.0'] }, advisories: [['A1', 'heron/x', FIX, 50]],
+  };
+  assert.deepEqual(short(makePlan(world({ ...parts, slots: 1 }), 'best')), ['a heron/x 2.1', 'b heron/x 2.1']);
+  assert.deepEqual(short(makePlan(world({ ...parts, slots: 2 }), 'best')), ['a heron/x 2.1', 'b heron/x 2.1', 'c y 1.1.0']);
+  const known = [...parts.advisories, ['A2', 'y', [{ introduced: '1.1.0', fixed: null }], 0]];
+  assert.deepEqual(short(makePlan(world({ ...parts, slots: 2, advisories: known }), 'best')),
+    ['a heron/x 2.1', 'b heron/x 2.1'], 'never into a release an advisory hits');
+});
+
+test('the checker counts slots and sees yanks and freezes', () => {
+  const input = world({
+    slots: 1, deployments: [['a', { 'heron/x': '1.0' }], ['b', { 'heron/x': '1.0' }], ['c', { 'heron/x': '1.0' }]],
+    releases: { 'heron/x': ['1.0', '2.0', '2.1', '2.2'] }, yanked: { 'heron/x': ['2.2.0'] },
+    advisories: [['A1', 'heron/x', FIX, 50]], freezes: { c: [{ from: 7, until: 7 }] },
+  });
+  const up = (deployment_id, version) => ({ deployment_id, ecosystem: 'heron', package: 'x', version });
+  assert.equal(planProblem(input, [up('a', '2.0'), up('b', '2.0.0')]), null, 'the same version, one slot');
+  assert.match(planProblem(input, [up('a', '2.0'), up('b', '2.1')]), /2 slots used of 1/);
+  assert.match(planProblem(input, [up('a', '2.2')]), /yanked/);
+  assert.match(planProblem(input, [up('c', '2.0')]), /frozen/);
+  assert.match(planProblem({ ...input, slots: 2 }, [up('a', '2.0')]), /could be closed/);
+});
