@@ -43,7 +43,10 @@ function packageEntry(key, released, yanked = []) {
   const gone = new Set(yanked.map((version) => index.get(versionKey(ecosystem, version))));
   const nextOffered = new Array(versions.length + 1).fill(versions.length);
   for (let i = versions.length - 1; i >= 0; i -= 1) nextOffered[i] = gone.has(i) ? nextOffered[i + 1] : i;
-  return { key, ecosystem, name, versions, index, nextOffered, shared: ecosystem !== 'plain' };
+  return {
+    key, ecosystem, name, versions, index, nextOffered, shared: ecosystem !== 'plain',
+    asked: new Map(),              // text as written -> position, filled by `positionOf`
+  };
 }
 
 export function buildCatalog({ releases, yanked, advisories }) {
@@ -58,7 +61,12 @@ export function buildCatalog({ releases, yanked, advisories }) {
 }
 
 /** The position of `version`, however it is written, or undefined when it is not released. */
-export const positionOf = (entry, version) => entry.index.get(versionKey(entry.ecosystem, version));
+export function positionOf(entry, version) {
+  if (!entry.asked.has(version)) {
+    entry.asked.set(version, entry.index.get(versionKey(entry.ecosystem, version)));
+  }
+  return entry.asked.get(version);
+}
 
 export const isOffered = (entry, at) => entry.nextOffered[at] === at;
 

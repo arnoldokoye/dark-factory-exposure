@@ -101,16 +101,15 @@ function jobOf(model, deployment, open, day) {
   if (from === undefined || entry.nextOffered[from + 1] > newest || !hitting(from).length) return null;
 
   // the shared picture, corrected for the exposures here that are or fall overdue this week
-  const late = new Map();
+  const local = (rows) => rows.map((row) => rowFor(row, open.get(row.advisory.advisory_id), day));
+  const shared = hitting(from);
+  const before = local(shared);
   let steps = model.steps;
-  for (const row of hitting(from)) {
-    const here = rowFor(row, open.get(row.advisory.advisory_id), day);
-    if (here === row) continue;
-    late.set(row, here);
+  for (let i = 0; i < before.length; i += 1) {
+    if (before[i] === shared[i]) continue;
     if (steps === model.steps) steps = model.steps.slice();
-    addSpans(steps, row.spans, here.total - row.total);
+    addSpans(steps, before[i].spans, before[i].total - shared[i].total);
   }
-  const local = (rows) => (late.size ? rows.map((row) => late.get(row) ?? row) : rows);
 
   let now = 0;
   let to = -1;
@@ -124,7 +123,6 @@ function jobOf(model, deployment, open, day) {
     }
   }
 
-  const before = local(hitting(from));
   const savings = (rows) => {
     const after = local(rows);
     const daily = new Array(WEEK).fill(0);
@@ -157,10 +155,13 @@ function jobOf(model, deployment, open, day) {
 }
 
 /** The best net saving of waiting for one of the days in `job.days` other than `except`. */
-function alternative(job, prices, except) {
+function alternative({ days, later, sharers }, prices, except) {
   let best = 0;
-  for (const t of job.days) {
-    if (t !== except) best = Math.max(best, job.later[t] - prices[t] / job.sharers[t]);
+  for (let i = 0; i < days.length; i += 1) {
+    const t = days[i];
+    if (t === except) continue;
+    const net = later[t] - prices[t] / sharers[t];
+    if (net > best) best = net;
   }
   return best;
 }
@@ -184,17 +185,27 @@ function expectedSlots(day, slots, plans) {
 function slotPrices(jobs, slots) {
   const prices = new Array(WEEK).fill(0);
   const byDay = prices.map((_, t) => jobs.filter((job) => job.days.includes(t)));
+  const bidders = new Map();       // a shared package's model, or a job -> its place in `bids`
+  for (const job of jobs) {
+    const bidder = job.model.entry.shared ? job.model : job;
+    if (!bidders.has(bidder)) bidders.set(bidder, bidders.size);
+    job.bidder = bidders.get(bidder);
+  }
+  const bids = new Float64Array(bidders.size);
   for (let round = 0; round < PRICE_ROUNDS; round += 1) {
+    let settled = true;
     for (let t = WEEK - 1; t >= 0; t -= 1) {
-      const bids = new Map();
+      bids.fill(0);
       for (const job of byDay[t]) {
         const bid = (t ? job.later[t] : job.today) - alternative(job, prices, t);
-        const bidder = job.model.entry.shared ? job.model : job;
-        if (bid > 0) bids.set(bidder, (bids.get(bidder) ?? 0) + bid);
+        if (bid > 0) bids[job.bidder] += bid;
       }
-      prices[t] = bids.size > slots[t]
-        ? Float64Array.from(bids.values()).sort()[bids.size - 1 - slots[t]] : 0;
+      const wanted = bids.filter((bid) => bid > 0).sort();
+      const price = wanted.length > slots[t] ? wanted[wanted.length - 1 - slots[t]] : 0;
+      if (price !== prices[t]) settled = false;
+      prices[t] = price;
     }
+    if (settled) break;            // another round would change nothing
   }
   return prices;
 }

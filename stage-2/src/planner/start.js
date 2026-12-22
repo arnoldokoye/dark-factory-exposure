@@ -2,38 +2,56 @@
 // shared, yanked releases and frozen deployments are out, and the walk goes to the end of the list.
 import { packageKey } from '../versions.js';
 import { buildCatalog, covers, oldestCloser, positionOf, slotKey, upgradeTo } from './catalog.js';
-import { byText, isOpen, pairKey, weightOn } from './common.js';
+import { byText, isOpen, weightOn } from './common.js';
 
-export function planStart(input, catalog = buildCatalog(input)) {
-  const { day, slots, deployments, advisories, exposures } = input;
+/** The exposures some allowed upgrade closes: by weight, then deployment, then advisory. All
+ *  exposures of one package on one deployment share one `pair` object. */
+function rankedExposures(input, catalog) {
+  const { day, deployments, advisories, exposures } = input;
+  const facts = new Map();         // advisory id -> what every deployment asks of it
+  [...advisories.keys()].sort(byText).forEach((id, order) => {
+    const advisory = advisories.get(id);
+    const key = packageKey(advisory.ecosystem, advisory.package);
+    facts.set(id, {
+      advisory, key, order, entry: catalog.packages.get(key), spans: catalog.spans.get(id), closers: new Map(),
+    });
+  });
   const ranked = [];
-  for (const [deploymentId, open] of exposures) {
+  [...exposures.keys()].sort(byText).forEach((deploymentId, deploymentOrder) => {
     const deployment = deployments.get(deploymentId);
-    if (!isOpen(input, deployment, day)) continue;
-    for (const [advisoryId, exposure] of open) {
-      const advisory = advisories.get(advisoryId);
-      const key = packageKey(advisory.ecosystem, advisory.package);
-      const entry = catalog.packages.get(key);
-      const from = positionOf(entry, deployment.packages.get(key));
-      const spans = catalog.spans.get(advisoryId);
-      const to = oldestCloser(entry, from, spans);
+    if (!isOpen(input, deployment, day)) return;
+    const pairs = new Map();
+    for (const [advisoryId, { fix_by: fixBy }] of exposures.get(deploymentId)) {
+      const { advisory, key, order, entry, spans, closers } = facts.get(advisoryId);
+      let pair = pairs.get(key);
+      if (!pair) {
+        pair = { deploymentId, entry, from: positionOf(entry, deployment.packages.get(key)) };
+        pairs.set(key, pair);
+      }
+      if (!closers.has(pair.from)) closers.set(pair.from, oldestCloser(entry, pair.from, spans));
+      const to = closers.get(pair.from);
       if (to < 0) continue;
       ranked.push({
-        deploymentId, advisoryId, entry, from, to, spans,
-        weight: weightOn(day, deployment.criticality, advisory, exposure.fix_by),
+        pair, to, spans, deploymentOrder, order,
+        weight: weightOn(day, deployment.criticality, advisory, fixBy),
       });
     }
-  }
-  ranked.sort((a, b) => b.weight - a.weight
-    || byText(a.deploymentId, b.deploymentId) || byText(a.advisoryId, b.advisoryId));
+  });
+  return ranked.sort((a, b) => b.weight - a.weight
+    || a.deploymentOrder - b.deploymentOrder || a.order - b.order);
+}
+
+export function planStart(input, catalog = buildCatalog(input)) {
+  const { slots } = input;
+  const ranked = rankedExposures(input, catalog);
 
   const upgrades = [];
-  const taken = new Set();         // deployment and package pairs with an upgrade
+  const taken = new Set();         // pairs of a deployment and a package with an upgrade
   const paid = new Set();          // slots in use
   const paidTargets = new Map();   // entry -> positions whose shared slot is in use
-  for (const { deploymentId, entry, from, to: oldest, spans } of ranked) {
-    const pair = pairKey(deploymentId, entry.key);
+  for (const { pair, to: oldest, spans } of ranked) {
     if (taken.has(pair)) continue;
+    const { deploymentId, entry, from } = pair;
     let to = oldest;
     if (paid.size >= slots && !paid.has(slotKey(entry, deploymentId, to))) {
       // no slot is left: only a version that already has one can take this upgrade
