@@ -11,6 +11,7 @@ export const PKG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 export const ECOSYSTEM_SET = new Set(ECOSYSTEMS);
 const DIGITS_RE = /^[0-9]+$/;
 const PLAIN_INT_RE = /^-?(0|[1-9][0-9]*)$/;
+const AS_OF_RE = /^(0|[1-9][0-9]*)$/;
 const UTF8_STRICT = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 export function isPlainObject(v) {
@@ -216,26 +217,59 @@ export function validateWindows(windows) {
   return ok(out);
 }
 
+function validateSingleRange(ecosystem, r) {
+  if (!isPlainObject(r) || !hasExactKeys(r, ['introduced', 'fixed'])) {
+    return fail('each range must have introduced and fixed fields');
+  }
+  const { introduced, fixed } = r;
+  if (introduced !== null && !isValidVersion(ecosystem, introduced)) {
+    return fail('invalid range introduced version');
+  }
+  if (fixed !== null && !isValidVersion(ecosystem, fixed)) {
+    return fail('invalid range fixed version');
+  }
+  if (introduced !== null && fixed !== null && compareVersions(ecosystem, introduced, fixed) >= 0) {
+    return fail('range introduced must be older than fixed');
+  }
+  return ok({ introduced, fixed });
+}
+
 export function validateRanges(ecosystem, ranges) {
   if (!Array.isArray(ranges) || ranges.length < 1 || ranges.length > 10) {
     return fail('ranges must contain 1 to 10 items');
   }
   const out = [];
   for (const r of ranges) {
-    if (!isPlainObject(r) || !hasExactKeys(r, ['introduced', 'fixed'])) {
-      return fail('each range must have introduced and fixed fields');
+    const res = validateSingleRange(ecosystem, r);
+    if (!res.ok) return res;
+    out.push(res.value);
+  }
+  return ok(out);
+}
+
+export function validateReleaseRequires(ecosystem, ownPackage, requires) {
+  if (!Array.isArray(requires) || requires.length > 10) {
+    return fail('requires must be an array of 0 to 10 items');
+  }
+  const seen = new Set();
+  const out = [];
+  for (const item of requires) {
+    if (!isPlainObject(item) || !hasExactKeys(item, ['package', 'range'])) {
+      return fail('each requirement must have exact package and range fields');
     }
-    const { introduced, fixed } = r;
-    if (introduced !== null && !isValidVersion(ecosystem, introduced)) {
-      return fail('invalid range introduced version');
+    if (!isValidPackageName(item.package)) {
+      return fail('invalid package name in requires');
     }
-    if (fixed !== null && !isValidVersion(ecosystem, fixed)) {
-      return fail('invalid range fixed version');
+    if (item.package === ownPackage) {
+      return fail('release cannot require its own package');
     }
-    if (introduced !== null && fixed !== null && compareVersions(ecosystem, introduced, fixed) >= 0) {
-      return fail('range introduced must be older than fixed');
+    if (seen.has(item.package)) {
+      return fail('duplicate package in requires');
     }
-    out.push({ introduced, fixed });
+    const r = validateSingleRange(ecosystem, item.range);
+    if (!r.ok) return r;
+    seen.add(item.package);
+    out.push({ package: item.package, range: r.value });
   }
   return ok(out);
 }
@@ -343,7 +377,8 @@ export function validateTokenBody(body) {
   return ok({ team_id: body.team_id, token: body.token, day });
 }
 
-const RELEASE_ALLOWED = new Set(['ecosystem', 'package', 'version', 'day']);
+const RELEASE_ALLOWED = new Set(['ecosystem', 'package', 'version', 'day', 'requires']);
+const YANK_ALLOWED = new Set(['ecosystem', 'package', 'version', 'day']);
 
 export function validateReleaseBody(body) {
   if (!isPlainObject(body) || !hasOnlyKeys(body, RELEASE_ALLOWED)) {
@@ -364,11 +399,17 @@ export function validateReleaseBody(body) {
   if (day === null) {
     return fail('day must be a non-negative integer');
   }
-  return ok({ ecosystem: eco.value, package: body.package, version: body.version, day });
+  let requires = [];
+  if (hasOwn(body, 'requires')) {
+    const reqRes = validateReleaseRequires(eco.value, body.package, body.requires);
+    if (!reqRes.ok) return reqRes;
+    requires = reqRes.value;
+  }
+  return ok({ ecosystem: eco.value, package: body.package, version: body.version, day, requires });
 }
 
 export function validateYankBody(body) {
-  if (!isPlainObject(body) || !hasOnlyKeys(body, RELEASE_ALLOWED)) {
+  if (!isPlainObject(body) || !hasOnlyKeys(body, YANK_ALLOWED)) {
     return fail('invalid yank fields');
   }
   if (!hasOwn(body, 'package') || !hasOwn(body, 'version') || !hasOwn(body, 'day')) {
@@ -553,9 +594,38 @@ export function validatePlanBody(body) {
   return ok({ day, slots });
 }
 
-const EXPOSURES_QUERY_ALLOWED = new Set(['deployment_id', 'limit', 'after', 'ecosystem']);
+const EXPOSURES_QUERY_ALLOWED = new Set(['deployment_id', 'limit', 'after', 'ecosystem', 'as_of']);
 
-export function validateExposuresQuery(searchParams) {
+export function parseAsOfParam(rawValue, floor = 0n, highestDay = 0n) {
+  if (typeof rawValue !== 'string' || !AS_OF_RE.test(rawValue)) {
+    return fail('as_of must be a non-negative integer without sign or leading zeroes');
+  }
+  const day = BigInt(rawValue);
+  if (day < floor || day > highestDay) {
+    return fail('as_of must be between the history floor and the highest accepted day');
+  }
+  return ok(day);
+}
+
+export function validateAsOfOnlyQuery(searchParams, floor = 0n, highestDay = 0n) {
+  let rawAsOf = null;
+  let seenAsOf = false;
+  for (const [k, v] of searchParams.entries()) {
+    if (k !== 'as_of' || seenAsOf) {
+      return fail('unknown or duplicate query parameter');
+    }
+    seenAsOf = true;
+    rawAsOf = v;
+  }
+  if (!seenAsOf) {
+    return ok({ asOf: null });
+  }
+  const parsed = parseAsOfParam(rawAsOf, floor, highestDay);
+  if (!parsed.ok) return parsed;
+  return ok({ asOf: parsed.value });
+}
+
+export function validateExposuresQuery(searchParams, floor = 0n, highestDay = 0n) {
   const seen = new Set();
   const raw = {};
   for (const [k, v] of searchParams.entries()) {
@@ -595,6 +665,13 @@ export function validateExposuresQuery(searchParams) {
     ecosystem = raw.ecosystem;
   }
 
+  let asOf = null;
+  if (hasOwn(raw, 'as_of')) {
+    const parsed = parseAsOfParam(raw.as_of, floor, highestDay);
+    if (!parsed.ok) return parsed;
+    asOf = parsed.value;
+  }
+
   const deploymentId = hasOwn(raw, 'deployment_id') ? raw.deployment_id : null;
-  return ok({ deploymentId, limit, after, ecosystem });
+  return ok({ deploymentId, limit, after, ecosystem, asOf });
 }

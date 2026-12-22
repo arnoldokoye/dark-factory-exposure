@@ -8,9 +8,11 @@ import {
   canonicalJson,
   extractBearerToken,
   extractIdempotencyKey,
+  parseAsOfParam,
   parseJsonBufferExact,
   stringifyJsonExact,
   validateAdvisoryBody,
+  validateAsOfOnlyQuery,
   validateChangeBody,
   validateExposuresQuery,
   validateFreezeBody,
@@ -269,4 +271,150 @@ test('Stage 2 validation: ecosystems, equivalent range bounds, yanks, freezes, a
   assert.equal(validateExposuresQuery(new URLSearchParams('ecosystem=pip')).ok, false);
   assert.equal(validateExposuresQuery(new URLSearchParams('ecosystem=plain&ecosystem=wren')).ok, false);
 });
+
+test('Stage 3 validation: release requires, yank rejects requires, and as_of query params', () => {
+  // Omitted and empty requires
+  const r0 = validateReleaseBody({ ecosystem: 'wren', package: 'app', version: '1.0.0', day: 0 });
+  assert.equal(r0.ok, true);
+  assert.deepEqual(r0.value.requires, []);
+
+  const rEmpty = validateReleaseBody({ ecosystem: 'wren', package: 'app', version: '1.0.0', day: 0, requires: [] });
+  assert.equal(rEmpty.ok, true);
+  assert.deepEqual(rEmpty.value.requires, []);
+
+  // 10 requirements accepted, 11 rejected
+  const tenReqs = Array.from({ length: 10 }, (_, i) => ({
+    package: `dep-${i}`,
+    range: { introduced: '1.0.0', fixed: '2.0.0' },
+  }));
+  assert.equal(
+    validateReleaseBody({ ecosystem: 'wren', package: 'app', version: '1.0.0', day: 0, requires: tenReqs }).ok,
+    true
+  );
+  const elevenReqs = [...tenReqs, { package: 'dep-10', range: { introduced: null, fixed: null } }];
+  assert.equal(
+    validateReleaseBody({ ecosystem: 'wren', package: 'app', version: '1.0.0', day: 0, requires: elevenReqs }).ok,
+    false
+  );
+
+  // Open-ended null bounds accepted
+  assert.equal(
+    validateReleaseBody({
+      ecosystem: 'wren',
+      package: 'app',
+      version: '1.0.0',
+      day: 0,
+      requires: [
+        { package: 'liba', range: { introduced: null, fixed: '2.0.0' } },
+        { package: 'libb', range: { introduced: '1.0.0', fixed: null } },
+        { package: 'libc', range: { introduced: null, fixed: null } },
+      ],
+    }).ok,
+    true
+  );
+
+  // Invalid requires shapes/values
+  assert.equal(validateReleaseBody({ ecosystem: 'wren', package: 'app', version: '1.0.0', day: 0, requires: null }).ok, false);
+  assert.equal(validateReleaseBody({ ecosystem: 'wren', package: 'app', version: '1.0.0', day: 0, requires: 'libz' }).ok, false);
+  // Own package
+  assert.equal(
+    validateReleaseBody({
+      ecosystem: 'wren',
+      package: 'app',
+      version: '1.0.0',
+      day: 0,
+      requires: [{ package: 'app', range: { introduced: '1.0.0', fixed: '2.0.0' } }],
+    }).ok,
+    false
+  );
+  // Duplicate package
+  assert.equal(
+    validateReleaseBody({
+      ecosystem: 'wren',
+      package: 'app',
+      version: '1.0.0',
+      day: 0,
+      requires: [
+        { package: 'libz', range: { introduced: '1.0.0', fixed: '2.0.0' } },
+        { package: 'libz', range: { introduced: '2.0.0', fixed: '3.0.0' } },
+      ],
+    }).ok,
+    false
+  );
+  // Extra field (ecosystem) on requirement item
+  assert.equal(
+    validateReleaseBody({
+      ecosystem: 'wren',
+      package: 'app',
+      version: '1.0.0',
+      day: 0,
+      requires: [{ ecosystem: 'wren', package: 'libz', range: { introduced: '1.0.0', fixed: '2.0.0' } }],
+    }).ok,
+    false
+  );
+  // Bad package name
+  assert.equal(
+    validateReleaseBody({
+      ecosystem: 'wren',
+      package: 'app',
+      version: '1.0.0',
+      day: 0,
+      requires: [{ package: 'Bad_Pkg', range: { introduced: '1.0.0', fixed: '2.0.0' } }],
+    }).ok,
+    false
+  );
+  // Bad range (equivalent bounds or introduced > fixed or wrong ecosystem version)
+  assert.equal(
+    validateReleaseBody({
+      ecosystem: 'wren',
+      package: 'app',
+      version: '1.0.0',
+      day: 0,
+      requires: [{ package: 'libz', range: { introduced: '1.0.0', fixed: '1.0.0+b1' } }],
+    }).ok,
+    false
+  );
+  assert.equal(
+    validateReleaseBody({
+      ecosystem: 'plain',
+      package: 'app',
+      version: '1.0.0',
+      day: 0,
+      requires: [{ package: 'libz', range: { introduced: '1.0.0-alpha', fixed: '2.0.0' } }],
+    }).ok,
+    false
+  );
+
+  // Yank must reject requires
+  assert.equal(
+    validateYankBody({ ecosystem: 'wren', package: 'app', version: '1.0.0', day: 0, requires: [] }).ok,
+    false
+  );
+
+  // as_of parsing and bounds (including BigInt > 2^53)
+  const big = 9007199254740993001n;
+  assert.deepEqual(parseAsOfParam('0', 0n, 10n), { ok: true, value: 0n });
+  assert.deepEqual(parseAsOfParam('10', 5n, 10n), { ok: true, value: 10n });
+  assert.deepEqual(parseAsOfParam(big.toString(), big - 1n, big), { ok: true, value: big });
+
+  for (const bad of ['', '-1', '+1', '00', '01', '1.0', ' 1', '1 ', 'abc', '4', '11']) {
+    assert.equal(parseAsOfParam(bad, 5n, 10n).ok, false, `expected bad as_of=${JSON.stringify(bad)}`);
+  }
+
+  // validateAsOfOnlyQuery
+  assert.deepEqual(validateAsOfOnlyQuery(new URLSearchParams(''), 0n, 10n), { ok: true, value: { asOf: null } });
+  assert.deepEqual(validateAsOfOnlyQuery(new URLSearchParams('as_of=7'), 5n, 10n), { ok: true, value: { asOf: 7n } });
+  assert.equal(validateAsOfOnlyQuery(new URLSearchParams('as_of=7&as_of=7'), 0n, 10n).ok, false);
+  assert.equal(validateAsOfOnlyQuery(new URLSearchParams('foo=bar'), 0n, 10n).ok, false);
+  assert.equal(validateAsOfOnlyQuery(new URLSearchParams('as_of='), 0n, 10n).ok, false);
+
+  // validateExposuresQuery with as_of
+  const qOk = validateExposuresQuery(new URLSearchParams('limit=5&ecosystem=wren&as_of=7'), 5n, 10n);
+  assert.equal(qOk.ok, true);
+  assert.equal(qOk.value.asOf, 7n);
+  assert.equal(validateExposuresQuery(new URLSearchParams('as_of=4'), 5n, 10n).ok, false);
+  assert.equal(validateExposuresQuery(new URLSearchParams('as_of=11'), 5n, 10n).ok, false);
+  assert.equal(validateExposuresQuery(new URLSearchParams('as_of=5&as_of=6'), 5n, 10n).ok, false);
+});
+
 

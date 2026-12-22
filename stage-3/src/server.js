@@ -15,6 +15,7 @@ import {
   sha256Hex,
   stringifyJsonExact,
   validateAdvisoryBody,
+  validateAsOfOnlyQuery,
   validateChangeBody,
   validateExploitedBody,
   validateExposuresQuery,
@@ -293,6 +294,10 @@ export function createApp({ dbPath, planFn = makePlan } = {}) {
                 package: body.package,
                 version: body.version,
                 day: body.day,
+                requires: body.requires.map((r) => ({
+                  package: r.package,
+                  range: { introduced: r.range.introduced, fixed: r.range.fixed },
+                })),
               },
             };
             event = { type: 'release', body };
@@ -572,7 +577,11 @@ export function createApp({ dbPath, planFn = makePlan } = {}) {
       if (!dep || (caller.role === 'team' && dep.team_id !== caller.teamId)) {
         return sendJson(res, 404, errBody('not_found', 'deployment not found'));
       }
-      return sendJson(res, 200, { deployment: state.formatDeployment(dep) });
+      const q = validateAsOfOnlyQuery(searchParams, state.asOfFloor, state.highestDay);
+      if (!q.ok) {
+        return sendJson(res, 422, errBody('validation_failed', q.message));
+      }
+      return sendJson(res, 200, { deployment: state.formatDeployment(dep, q.value.asOf) });
     }
 
     // Non-keyed GET endpoints
@@ -581,11 +590,15 @@ export function createApp({ dbPath, planFn = makePlan } = {}) {
     }
 
     if (route.kind === 'get_summary') {
-      return sendJson(res, 200, state.getSummary());
+      const q = validateAsOfOnlyQuery(searchParams, state.asOfFloor, state.highestDay);
+      if (!q.ok) {
+        return sendJson(res, 422, errBody('validation_failed', q.message));
+      }
+      return sendJson(res, 200, state.getSummary(q.value.asOf));
     }
 
     if (route.kind === 'get_exposures') {
-      const q = validateExposuresQuery(searchParams);
+      const q = validateExposuresQuery(searchParams, state.asOfFloor, state.highestDay);
       if (!q.ok) {
         return sendJson(res, 422, errBody('validation_failed', q.message));
       }

@@ -453,9 +453,82 @@ export const DASHBOARD_HTML = String.raw`<!DOCTYPE html>
     padding: 2px 7px;
   }
 
+  .via-meta {
+    margin-top: 2px;
+    font-size: 0.78rem;
+    color: var(--text-muted);
+    line-height: 1.3;
+  }
+
+  .topbar.is-open {
+    padding: 10px 16px;
+    margin-bottom: 14px;
+  }
+
+  .topbar.is-open .topbar-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 14px;
+  }
+
+  .topbar.is-open .topbar-head {
+    margin-bottom: 0;
+  }
+
+  .topbar.is-open h1 {
+    font-size: 1.05rem;
+  }
+
+  .topbar.is-open .topbar-sub {
+    display: none;
+  }
+
+  .topbar.is-open .token-form {
+    flex: 1 1 320px;
+    justify-content: flex-end;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .topbar.is-open .field {
+    flex: 0 1 240px;
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .topbar.is-open .field label {
+    font-size: 0.78rem;
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  .topbar.is-open input[type="password"] {
+    min-height: 34px;
+    padding: 5px 10px;
+    font-size: 0.86rem;
+    width: 100%;
+  }
+
+  .topbar.is-open .btn-primary {
+    min-height: 34px;
+    padding: 5px 12px;
+    font-size: 0.84rem;
+  }
+
+  .topbar.is-open .status-line {
+    margin-top: 6px;
+    font-size: 0.8rem;
+  }
+
   @media (max-width: 980px) {
     .summary-grid {
       grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .kpi-card.emphasis-risk {
+      grid-column: 1 / -1;
     }
   }
 
@@ -465,11 +538,44 @@ export const DASHBOARD_HTML = String.raw`<!DOCTYPE html>
     }
 
     .topbar {
-      padding: 14px;
+      padding: 12px 14px;
+    }
+
+    .topbar.is-open {
+      padding: 10px 12px;
+    }
+
+    .topbar.is-open .token-form {
+      flex: 1 1 100%;
+      justify-content: flex-start;
+    }
+
+    .topbar.is-open .field {
+      flex: 1 1 160px;
     }
 
     .summary-grid {
-      grid-template-columns: 1fr;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+
+    .kpi-card {
+      padding: 10px 12px;
+      gap: 2px;
+    }
+
+    .kpi-card.emphasis-risk {
+      grid-column: 1 / -1;
+    }
+
+    .kpi-value {
+      font-size: 1.32rem;
+    }
+
+    .kpi-help {
+      font-size: 0.72rem;
+      line-height: 1.25;
     }
 
     .panel-toolbar {
@@ -543,30 +649,32 @@ export const DASHBOARD_HTML = String.raw`<!DOCTYPE html>
 </head>
 <body>
 <div class="shell">
-  <header class="topbar">
-    <div class="topbar-head">
-      <div>
-        <h1>Fleet Exposure Dashboard</h1>
-        <p class="topbar-sub">Monitor fleet vulnerability risk, exploited advisories, and SLA deadlines across ecosystems.</p>
+  <header id="topbar" class="topbar">
+    <div class="topbar-row">
+      <div class="topbar-head">
+        <div>
+          <h1>Fleet Exposure Dashboard</h1>
+          <p class="topbar-sub">Monitor fleet vulnerability risk, exploited advisories, and SLA deadlines across ecosystems.</p>
+        </div>
       </div>
-    </div>
 
-    <form id="token-form" class="token-form" novalidate>
-      <div class="field">
-        <label for="token-input">Operations token</label>
-        <input
-          id="token-input"
-          data-testid="dashboard-token"
-          type="password"
-          autocomplete="off"
-          spellcheck="false"
-          placeholder="Paste active ops bearer token"
-        >
-      </div>
-      <button id="open-btn" data-testid="dashboard-open" type="submit" class="btn btn-primary">
-        Open dashboard
-      </button>
-    </form>
+      <form id="token-form" class="token-form" novalidate>
+        <div class="field">
+          <label for="token-input">Operations token</label>
+          <input
+            id="token-input"
+            data-testid="dashboard-token"
+            type="password"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="Paste active ops bearer token"
+          >
+        </div>
+        <button id="open-btn" data-testid="dashboard-open" type="submit" class="btn btn-primary">
+          Open dashboard
+        </button>
+      </form>
+    </div>
 
     <div id="error-box" data-testid="dashboard-error" class="alert-error" role="alert" aria-live="polite" hidden></div>
     <div id="status-line" class="status-line" aria-live="polite">Enter an active operations token to load the fleet view.</div>
@@ -579,31 +687,31 @@ export const DASHBOARD_HTML = String.raw`<!DOCTYPE html>
       <article id="card-risk" class="kpi-card emphasis-risk">
         <span class="kpi-label">Total Risk</span>
         <span class="kpi-value" data-testid="summary-risk"></span>
-        <span class="kpi-help">Weighted sum across open exposures (criticality &times; severity; 10&times; exploited, 5&times; overdue).</span>
+        <span class="kpi-help">Weighted risk (10&times; exploited, 5&times; overdue).</span>
       </article>
 
       <article id="card-exploited" class="kpi-card">
         <span class="kpi-label">Exploited Open</span>
         <span class="kpi-value" data-testid="summary-exploited-open"></span>
-        <span class="kpi-help">Open exposures with active exploitation in the wild. Prioritize immediately.</span>
+        <span class="kpi-help">Active exploitation; fix first.</span>
       </article>
 
       <article id="card-overdue" class="kpi-card">
         <span class="kpi-label">Overdue</span>
         <span class="kpi-value" data-testid="summary-overdue"></span>
-        <span class="kpi-help">Open exposures past their severity SLA fix-by day.</span>
+        <span class="kpi-help">Past SLA fix-by day.</span>
       </article>
 
       <article class="kpi-card">
         <span class="kpi-label">Open Exposures</span>
         <span class="kpi-value" data-testid="summary-open-exposures"></span>
-        <span class="kpi-help">Unresolved deployment and advisory pairs across all ecosystems.</span>
+        <span class="kpi-help">Unresolved pairs.</span>
       </article>
 
       <article class="kpi-card">
         <span class="kpi-label">Current Day</span>
         <span class="kpi-value" data-testid="summary-day"></span>
-        <span class="kpi-help">Latest accepted operational day recorded by the service.</span>
+        <span class="kpi-help">Latest accepted day.</span>
       </article>
     </section>
 
@@ -688,6 +796,7 @@ export const DASHBOARD_HTML = String.raw`<!DOCTYPE html>
     return JSON.parse(quoted);
   }
 
+  const topbar = document.getElementById('topbar');
   const form = document.getElementById('token-form');
   const tokenInput = document.getElementById('token-input');
   const openBtn = document.getElementById('open-btn');
@@ -712,6 +821,7 @@ export const DASHBOARD_HTML = String.raw`<!DOCTYPE html>
   const exposuresBody = document.getElementById('exposures-body');
 
   let activeToken = '';
+  let hasOpened = false;
   let loadSeq = 0;
   let activeController = null;
 
@@ -725,6 +835,7 @@ export const DASHBOARD_HTML = String.raw`<!DOCTYPE html>
 
   function clearFleet() {
     fleetView.hidden = true;
+    topbar.classList.remove('is-open');
     ecoSelect.value = '';
     summaryDayEl.textContent = '';
     summaryOpenEl.textContent = '';
@@ -738,11 +849,13 @@ export const DASHBOARD_HTML = String.raw`<!DOCTYPE html>
   }
 
   function showError(message) {
+    const wasOpen = hasOpened;
+    hasOpened = false;
     activeToken = '';
     clearFleet();
     errorBox.textContent = message;
     errorBox.hidden = false;
-    statusLine.textContent = 'Fleet view closed.';
+    statusLine.textContent = wasOpen ? 'Fleet view closed.' : '';
   }
 
   function hideError() {
@@ -850,14 +963,22 @@ export const DASHBOARD_HTML = String.raw`<!DOCTYPE html>
       tdId.appendChild(idWrap);
       tr.appendChild(tdId);
 
-      // Column 2: Ecosystem + Package
+      // Column 2: Ecosystem + Package (plus supplemental via reachability)
       const tdPkg = document.createElement('td');
       tdPkg.setAttribute('data-label', 'Package');
+      const pkgWrap = document.createElement('div');
       const pkgSpan = document.createElement('span');
       pkgSpan.className = 'mono';
       pkgSpan.setAttribute('data-testid', baseId + '-package');
       pkgSpan.textContent = String(exp.ecosystem) + ' ' + String(exp.package);
-      tdPkg.appendChild(pkgSpan);
+      pkgWrap.appendChild(pkgSpan);
+      if (Array.isArray(exp.via)) {
+        const viaEl = document.createElement('div');
+        viaEl.className = 'via-meta';
+        viaEl.textContent = exp.via.length > 0 ? 'via: ' + exp.via.join(', ') : 'via: none';
+        pkgWrap.appendChild(viaEl);
+      }
+      tdPkg.appendChild(pkgWrap);
       tr.appendChild(tdPkg);
 
       // Column 3: Version
@@ -956,9 +1077,11 @@ export const DASHBOARD_HTML = String.raw`<!DOCTYPE html>
       const exposures = parseExactJson(texts[1]);
 
       activeToken = token;
+      hasOpened = true;
       hideError();
       renderSummary(summary);
       renderExposures(exposures, ecosystem);
+      topbar.classList.add('is-open');
       fleetView.hidden = false;
       statusLine.textContent = 'Fleet view loaded for day ' + String(summary.day) + '.';
     } catch (err) {
